@@ -7,11 +7,11 @@
 //! It reports the PHYSICAL button (left or right), not "next" or "back". Which one is "next"
 //! depends on the orientation, and only the main logic knows the orientation.
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_rp::{gpio::Input, mode::Async};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Sender};
 use embassy_time::Timer;
-use ese_ui::buttons::{BOTH_WINDOW_MS, DEBOUNCE_MS, repeat_delay_ms};
+use ese_ui::buttons::{BOTH_WINDOW_MS, DEBOUNCE_MS, ROTATE_HOLD_MS, repeat_delay_ms};
 
 /// What the fingers did. `Left` / `Right` come again and again, faster and faster, while the
 /// button is held (hold to repeat).
@@ -21,6 +21,9 @@ pub enum Press {
     Left,
     /// USER2, GPIO 9
     Right,
+    /// Both buttons held for 1 s. Comes once per hold: the buttons must be released before
+    /// it can come again.
+    BothHeld,
 }
 
 /// Waits for the buttons and sends each `Press` into the PRESSES queue.
@@ -50,10 +53,21 @@ pub async fn task(
         // `match` on a tuple checks both pins at once (C: nested if/else).
         match (left.is_low(), right.is_low()) {
             (true, true) => {
-                // Both pressed: does nothing (only the up-and-down gesture turns the
-                // screen). Wait until BOTH are up, so the last finger is not counted as a
-                // normal press.
+                // Both pressed: report BothHeld if they stay down for ROTATE_HOLD_MS (1 s).
                 repeat_count = 0;
+                // `select3` waits for whichever of three things comes first: left released,
+                // right released, or the timer. Only the timer means "held long enough".
+                if let Either3::Third(_) = select3(
+                    left.wait_for_high(),
+                    right.wait_for_high(),
+                    Timer::after_millis(ROTATE_HOLD_MS),
+                )
+                .await
+                {
+                    presses.send(Press::BothHeld).await;
+                }
+                // Wait until BOTH are up: one report per hold, and the last finger is not
+                // counted as a normal press.
                 left.wait_for_high().await;
                 right.wait_for_high().await;
                 Timer::after_millis(DEBOUNCE_MS).await;

@@ -1,4 +1,11 @@
-# App: Hello ESE with flip on up and down
+# App: air quality screens with 180 degree turn
+
+## Current state (version 3)
+
+- 6 screens (temperature, humidity, pressure, gas, air quality, about), stepped with the two buttons; the RGB LED rates the shown value. All values, gas included, are measured once per second.
+- Holding both buttons for 1 s turns the screen by 180 degrees. Holding longer does nothing more: release both buttons, then hold again for the next turn. After a turn, "next" is again the right button.
+- The up-and-down gesture is switched off, because it was not reliable on the board: it missed real moves and reacted to small ones. Its code (`pressure.rs`, `orientation.rs`) is in git history at commit 0a20094. The sections below describe how it worked (versions 1 and 2).
+- Modules in `firmware/src/bin/app/`: `main.rs` (main logic), `sensor.rs`, `buttons.rs`, `display.rs`, `led.rs`.
 
 ## What the app does
 

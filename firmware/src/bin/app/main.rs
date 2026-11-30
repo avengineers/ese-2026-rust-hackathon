@@ -1,9 +1,8 @@
-//! Air quality app: shows the sensor values on 5 screens, steps through them with the
+//! Air quality app: shows the sensor values on 6 screens, steps through them with the
 //! buttons, rates the shown value on the RGB LED, and turns the screen by 180 degrees when
-//! the board is moved up and down. Spec: docs/app.md. Run with `cargo run --release --bin app`.
+//! both buttons are held for 1 s. Spec: docs/app.md. Run with `cargo run --release --bin app`.
 //!
 //! Data flow, each arrow is a queue (diagram in docs/app.md):
-//!   sensor task  --MOVES-->        orientation task --FLIPS--> main logic
 //!   sensor task  --MEASUREMENTS--> main logic
 //!   buttons task --PRESSES-->      main logic
 //!   main logic   --VIEWS-->        display task
@@ -22,13 +21,12 @@
 mod buttons;
 mod display;
 mod led;
-mod orientation;
-mod pressure;
+mod sensor;
 
 // `use` makes names from other modules or crates (libraries) usable without the full path.
 use defmt::info;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, select};
 use embassy_rp::{
     bind_interrupts,
     gpio::{self, Input, Pull},
@@ -55,15 +53,11 @@ use panic_probe as _;
 
 use buttons::Press;
 use display::View;
-use orientation::Flip;
-use pressure::Move;
 
 // The queues between the tasks, like FreeRTOS queues, 4 entries each. Each queue has exactly
 // one task that sends and one that receives. They are statics (global variables) because
 // they must live as long as the program and be shared by tasks.
 // CriticalSectionRawMutex: each access is protected by disabling interrupts for a moment.
-static MOVES: Channel<CriticalSectionRawMutex, Move, 4> = Channel::new();
-static FLIPS: Channel<CriticalSectionRawMutex, Flip, 4> = Channel::new();
 static MEASUREMENTS: Channel<CriticalSectionRawMutex, Option<Measurement>, 4> = Channel::new();
 static PRESSES: Channel<CriticalSectionRawMutex, Press, 4> = Channel::new();
 static VIEWS: Channel<CriticalSectionRawMutex, View, 4> = Channel::new();
@@ -126,15 +120,7 @@ async fn main(spawner: Spawner) {
     // owns and the queue ends it uses: a sender can only put in, a receiver only take out.
     // `.unwrap()` stops with a panic if the task could not be created (an assert).
     // Input processing
-    spawner.spawn(
-        pressure::task(
-            BME690::new(i2c_sensor),
-            MOVES.sender(),
-            MEASUREMENTS.sender(),
-        )
-        .unwrap(),
-    );
-    spawner.spawn(orientation::task(MOVES.receiver(), FLIPS.sender()).unwrap());
+    spawner.spawn(sensor::task(BME690::new(i2c_sensor), MEASUREMENTS.sender()).unwrap());
     spawner.spawn(buttons::task(left, right, PRESSES.sender()).unwrap());
     // Output processing
     spawner.spawn(display::task(i2c_display, VIEWS.receiver()).unwrap());
@@ -149,14 +135,19 @@ async fn main(spawner: Spawner) {
     let mut air_quality_index = AirQualityIndex::new();
     let mut air_quality = AirQuality::WarmingUp;
     loop {
-        // Sleep until one of the three input queues has an entry. `select3` waits for
-        // whichever comes first, like waiting on three event flags at once, and tells which
-        // one it was (`Either3::First`, `Second` or `Third`).
-        match select3(PRESSES.receive(), FLIPS.receive(), MEASUREMENTS.receive()).await {
+        // Sleep until one of the two input queues has an entry. `select` waits for whichever
+        // comes first, like waiting on two event flags at once, and tells which one it was
+        // (`Either::First` or `Either::Second`).
+        match select(PRESSES.receive(), MEASUREMENTS.receive()).await {
+            // Both buttons held for 1 s: turn by 180 degrees, from any orientation.
+            Either::First(Press::BothHeld) => {
+                orientation = orientation.rotate_cw().rotate_cw();
+                info!("buttons: rotation {} deg", orientation.degrees());
+            }
             // One button: which one is "next" depends on the orientation. decode() from the
             // ese-ui crate knows that, so after every turn "next" is again the right button
             // (landscape) or the bottom button (portrait).
-            Either3::First(press) => {
+            Either::First(press) => {
                 match decode(press == Press::Left, press == Press::Right, orientation) {
                     Action::Next => screen = screen.next(),
                     Action::Back => screen = screen.prev(),
@@ -165,14 +156,9 @@ async fn main(spawner: Spawner) {
                 }
                 info!("buttons: screen {}", screen.number());
             }
-            // Up-and-down gesture: turn by 180 degrees, from any orientation.
-            Either3::Second(Flip) => {
-                orientation = orientation.rotate_cw().rotate_cw();
-                info!("gesture: rotation {} deg", orientation.degrees());
-            }
             // New values from the sensor, once per second.
             // Implements: FR-11
-            Either3::Third(new_measurement) => {
+            Either::Second(new_measurement) => {
                 measurement = new_measurement;
                 air_quality = air_quality_index.update(
                     measurement.and_then(|m| m.gas_resistance_ohm),
