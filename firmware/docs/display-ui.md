@@ -25,7 +25,7 @@ used in any orientation.
 | FR-7 | In every orientation "next" is the button on the right (landscape) or at the bottom (portrait) |
 | FR-8 | The shown value refreshes every second without a button press |
 | FR-9 | Button bounce must not cause extra steps; pressing both buttons must not cause a step |
-| FR-10 | The RGB LED rates the shown value: green = good, yellow = borderline, red = bad; blue = not rated (pressure, gas heater not stable); off on the About screen or after a failed measurement |
+| FR-10 | The RGB LED rates the shown value: green = good, yellow = borderline, red = bad; blue = info, not rated (pressure, gas heater not stable, About screen); off after a failed measurement |
 | NFR-1 | No heap, no floating point (`no_std`, fixed-point integers) |
 | NFR-2 | The CPU sleeps while waiting (interrupt-driven, no busy polling) |
 | NFR-3 | UI logic is testable on a PC without hardware |
@@ -52,7 +52,7 @@ The RGB LED shows how good the value on the screen is:
 | Humidity | 40–60 % | 30–40 / 60–70 % | otherwise | — |
 | Pressure | — | — | — | blue (weather, not room air) |
 | Gas | > 50 kOhm | 10–50 kOhm | < 10 kOhm | blue while `--` |
-| About | — | — | — | off |
+| About | — | — | — | blue (info) |
 
 The limits are rough indoor-comfort values in `ui/src/rating.rs`. The sensor reads a
 bit warm (see section 7), and gas resistance differs from sensor to sensor; a real
@@ -222,7 +222,7 @@ cargo test
 
 `ui/` lives outside `firmware/`, so it isn't affected by the firmware's RP2354 target and
 builds for your PC (same convention as `bme690-compensation/`).
-32 tests in the `ese-ui` crate:
+33 tests in the `ese-ui` crate:
 
 | Module | What is tested | Requirements |
 |---|---|---|
@@ -230,7 +230,7 @@ builds for your PC (same convention as `bme690-compensation/`).
 | `buttons` | decode in normal and upside-down orientation, both/none independent of orientation, the two buttons always do opposite things, repeat delay never grows, readable first step, minimum delay, timing constants consistent, refresh interval | FR-4, FR-5, FR-7, FR-8, FR-9 |
 | `orientation` | 4 turns return to start, each turn adds 90°, portrait only at 90°/270°, opposite orientations swap the buttons | FR-5, FR-6, FR-7 |
 | `format` | positive, negative (`-0.05`), zero, extreme values (`i32::MIN/MAX`), typical temperatures fit portrait width | FR-6, NFR-1 |
-| `rating` | temperature, humidity and gas bands including the exact limits, every screen has a rating, all colors distinct and "off" is dark | FR-10 |
+| `rating` | temperature, humidity and gas bands including the exact limits, every screen has a rating, all colors distinct and "off" is dark, yellow uses dimmed green | FR-10 |
 
 ### 6.2 Manual tests on the board
 
@@ -281,7 +281,7 @@ Requirement → code that implements it → tests that verify it.
 | FR-7 | `orientation.rs`: `left_button_is_next`; `buttons.rs`: `decode` | `decode_normal_orientation`, `decode_upside_down_swaps_buttons`, `each_button_does_the_opposite_of_the_other`, `opposite_orientations_have_opposite_button_mapping`, `normal_orientation_has_right_button_as_next` | M10 |
 | FR-8 | `buttons.rs`: `REFRESH_MS`; `display.rs`: steps 1 and 3 | `values_refresh_at_least_every_second` | M2 |
 | FR-9 | `buttons.rs`: `DEBOUNCE_MS`, `BOTH_WINDOW_MS`, `decode`; `display.rs`: step 4, both-held branch | `both_and_none_ignore_orientation`, `timing_values_are_sane` | M6, M7 |
-| FR-10 | `rating.rs`: `rate`, `rate_temperature`, `rate_humidity`, `rate_gas`, `Rating::rgb`; `display.rs`: step 2b | `temperature_bands_and_limits`, `humidity_bands_and_limits`, `gas_higher_resistance_is_better`, `every_screen_has_a_rating`, `colors_are_distinct_and_off_is_dark` | M12 |
+| FR-10 | `rating.rs`: `rate`, `rate_temperature`, `rate_humidity`, `rate_gas`, `Rating::rgb_percent`, `YELLOW_GREEN_PERCENT`; `display.rs`: step 2b (PWM) | `temperature_bands_and_limits`, `humidity_bands_and_limits`, `gas_higher_resistance_is_better`, `every_screen_has_a_rating`, `colors_are_distinct_and_off_is_dark`, `yellow_has_dimmed_green` | M12 |
 | NFR-1 | `lib.rs`: `no_std`; `format.rs`: `write_hundredths` | `positive_values`, `negative_values_keep_their_sign`, `extreme_values_do_not_panic` | I2 |
 | NFR-2 | `display.rs`: step 3 | — | I1 |
 | NFR-3 | `lib.rs` (crate without hardware dependencies) | the whole `ese-ui` test suite | I2 |

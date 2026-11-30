@@ -20,22 +20,27 @@ pub enum Rating {
     Warning,
     /// Red
     Bad,
-    /// Blue: value is shown but not rated (pressure, gas heater not stable yet)
+    /// Blue: info only, not rated (pressure, gas heater not stable yet, About screen)
     Neutral,
-    /// LED off: nothing to rate (About screen, measurement failed)
+    /// LED off: measurement failed
     Off,
 }
 
+/// Green brightness in % for yellow. Green looks much brighter than red to the eye, so
+/// at full green the mix looks green, not yellow. Lower = more orange, higher = greener.
+pub const YELLOW_GREEN_PERCENT: u8 = 25;
+
 impl Rating {
-    /// Which LED colors to switch on: `(red, green, blue)`.
+    /// Brightness of each LED color in percent (0 = off, 100 = full): `(red, green, blue)`.
+    /// The firmware turns this into a PWM duty cycle.
     /// Implements: FR-10
-    pub fn rgb(self) -> (bool, bool, bool) {
+    pub fn rgb_percent(self) -> (u8, u8, u8) {
         match self {
-            Rating::Good => (false, true, false),
-            Rating::Warning => (true, true, false),
-            Rating::Bad => (true, false, false),
-            Rating::Neutral => (false, false, true),
-            Rating::Off => (false, false, false),
+            Rating::Good => (0, 100, 0),
+            Rating::Warning => (100, YELLOW_GREEN_PERCENT, 0),
+            Rating::Bad => (100, 0, 0),
+            Rating::Neutral => (0, 0, 100),
+            Rating::Off => (0, 0, 0),
         }
     }
 }
@@ -105,7 +110,7 @@ pub fn rate(screen: Screen, v: &Values) -> Rating {
         Screen::Humidity => rate_humidity(v.humidity_milli_percent),
         Screen::Pressure => Rating::Neutral,
         Screen::Gas => rate_gas(v.gas_resistance_ohm),
-        Screen::About => Rating::Off,
+        Screen::About => Rating::Neutral,
     }
 }
 
@@ -164,7 +169,7 @@ mod tests {
         assert_eq!(rate(Screen::Humidity, &v), Rating::Bad);
         assert_eq!(rate(Screen::Pressure, &v), Rating::Neutral);
         assert_eq!(rate(Screen::Gas, &v), Rating::Bad);
-        assert_eq!(rate(Screen::About, &v), Rating::Off);
+        assert_eq!(rate(Screen::About, &v), Rating::Neutral);
     }
 
     /// Verifies: FR-10
@@ -179,9 +184,25 @@ mod tests {
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
-                assert_ne!(a.rgb(), b.rgb(), "{:?} and {:?} look the same", a, b);
+                assert_ne!(
+                    a.rgb_percent(),
+                    b.rgb_percent(),
+                    "{:?} and {:?} look the same",
+                    a,
+                    b
+                );
             }
+            let (r, g, bl) = a.rgb_percent();
+            assert!(r <= 100 && g <= 100 && bl <= 100, "{:?} above 100 %", a);
         }
-        assert_eq!(Rating::Off.rgb(), (false, false, false));
+        assert_eq!(Rating::Off.rgb_percent(), (0, 0, 0));
+    }
+
+    /// Verifies: FR-10
+    #[test]
+    fn yellow_has_dimmed_green() {
+        let (r, g, b) = Rating::Warning.rgb_percent();
+        assert_eq!((r, b), (100, 0));
+        assert!(g > 0 && g < 100, "green must be dimmed, not off or full");
     }
 }

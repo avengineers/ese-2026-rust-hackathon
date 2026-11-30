@@ -9,7 +9,7 @@
 //!   and portrait, and the buttons are re-mapped so "next" stays right / bottom.
 //! - The current screen is redrawn every second, so the temperature stays fresh.
 //! - The RGB LED rates the shown value: green = good, yellow = borderline, red = bad,
-//!   blue = not rated (pressure), off = About screen or measurement error.
+//!   blue = info, not rated (pressure, About), off = measurement error.
 //!
 //! This file only does the HARDWARE parts (pins, I2C, drawing, waiting).
 //! The decisions (which screen is next, what a button means, timing values, number
@@ -21,8 +21,9 @@
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_rp::gpio::{self, Input, Level, Output, Pull};
+use embassy_rp::gpio::{self, Input, Pull};
 use embassy_rp::peripherals::{I2C0, I2C1, PIN_8, PIN_9};
+use embassy_rp::pwm::{self, Pwm};
 use embassy_rp::{bind_interrupts, i2c};
 use embassy_time::Timer;
 use embedded_graphics::{
@@ -113,15 +114,24 @@ async fn main(_spawner: Spawner) {
     let mut btn_left = Input::new_async(p.PIN_8, Irqs, Pull::Up);
     let mut btn_right = Input::new_async(p.PIN_9, Irqs, Pull::Up);
 
-    // ---------- RGB LED (GPIO21/22/23) ----------
-    // Active LOW: start with High = off, then invert so set_high() means "on".
+    // ---------- RGB LED (GPIO21/22/23) via PWM, so colors can be dimmed ----------
+    // PWM slices: GPIO21 = slice 2 channel B, GPIO22 = slice 3 A, GPIO23 = slice 3 B.
+    // top = 99 -> compare 0..=100 is the brightness in percent (100 = top + 1 = always on).
+    // Divider 255 -> 150 MHz / 255 / 100 ≈ 5.9 kHz, far too fast to see flicker.
+    // Active LOW: invert both channels so a higher compare means brighter.
     // Note: the red LED never turns off entirely (series resistor a bit too small).
-    let mut led_red = Output::new(p.PIN_21, Level::High);
-    let mut led_green = Output::new(p.PIN_22, Level::High);
-    let mut led_blue = Output::new(p.PIN_23, Level::High);
-    led_red.set_inversion(true);
-    led_green.set_inversion(true);
-    led_blue.set_inversion(true);
+    let mut led_cfg = pwm::Config::default();
+    led_cfg.top = 99;
+    led_cfg.divider_x16 = 255 * 16;
+    led_cfg.invert_a = true;
+    led_cfg.invert_b = true;
+    led_cfg.compare_a = 0;
+    led_cfg.compare_b = 0;
+    let mut red_cfg = led_cfg.clone();
+    let mut green_blue_cfg = led_cfg.clone();
+    let mut led_red = Pwm::new_output_b(p.PWM_SLICE2, p.PIN_21, red_cfg.clone());
+    let mut led_green_blue =
+        Pwm::new_output_ab(p.PWM_SLICE3, p.PIN_22, p.PIN_23, green_blue_cfg.clone());
 
     // ---------- UI state ----------
     let mut screen = Screen::Temperature;
@@ -230,10 +240,13 @@ async fn main(_spawner: Spawner) {
 
         // ===== 2b. RGB LED shows how good the shown value is =====
         // Implements: FR-10
-        let (r, g, b) = rating.rgb();
-        led_red.set_level(Level::from(r));
-        led_green.set_level(Level::from(g));
-        led_blue.set_level(Level::from(b));
+        // Brightness in percent = PWM compare value (top is 99).
+        let (r, g, b) = rating.rgb_percent();
+        red_cfg.compare_b = r.into();
+        led_red.set_config(&red_cfg);
+        green_blue_cfg.compare_a = g.into();
+        green_blue_cfg.compare_b = b.into();
+        led_green_blue.set_config(&green_blue_cfg);
 
         // ===== 3. Wait until a button is DOWN, or the refresh time passes =====
         // Implements: FR-8, NFR-2 (CPU sleeps until an interrupt or timer)
