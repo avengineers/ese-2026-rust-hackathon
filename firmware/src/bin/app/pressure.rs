@@ -125,6 +125,9 @@ pub async fn task(
             frozen -= 1;
             continue;
         }
+        // One log line per reading that goes into the move detection, for the live plot:
+        // `cargo run --release --bin app | uv run ../tools/plot_pressure.py`
+        info!("P {}", measurement.pressure_pa);
         // `as f64` is a type cast, like `(double)x` in C. The sensor gives whole pascals;
         // the average gives the fractions back.
         raw[readings % AVERAGE_N] = measurement.pressure_pa as f64;

@@ -11,6 +11,10 @@ Lines that are not pressure values are passed through to the terminal.
     cargo run --release --bin pressure_plot | uv run ../tools/plot_pressure.py
 
 Slow up and down moves of the board are shaded in the graph (green UP, red DOWN).
+With the `app` firmware, each screen turn by the gesture is drawn as a vertical line:
+
+    cargo run --release --bin app | uv run ../tools/plot_pressure.py
+
 Check the detection on made-up data: uv run tools/plot_pressure.py --selftest
 """
 
@@ -35,7 +39,11 @@ END_PA = 1.0
 # defmt line: "<seconds since boot> [INFO ] P <pascal> (pressure_plot src/bin/...)"
 LINE = re.compile(r"^\s*(\d+\.\d+)\s+\[INFO\s*\]\s+P\s+(-?\d+(?:\.\d+)?)")
 
+# app firmware: "<seconds> [INFO ] gesture: rotation 180 deg (app src/bin/...)"
+ROTATION = re.compile(r"^\s*(\d+\.\d+)\s+\[INFO\s*\]\s+gesture: rotation (\d+) deg")
+
 samples: deque[tuple[float, float]] = deque()
+rotations: deque[tuple[float, int]] = deque()
 
 
 def read_stdin() -> None:
@@ -43,8 +51,11 @@ def read_stdin() -> None:
         match = LINE.match(line)
         if match:
             samples.append((float(match[1]), float(match[2])))
-        else:
-            sys.stderr.write(line)
+            continue
+        rotation = ROTATION.match(line)
+        if rotation:
+            rotations.append((float(rotation[1]), int(rotation[2])))
+        sys.stderr.write(line)
 
 
 def moving_average(times: list[float], values: list[float]) -> list[float]:
@@ -119,6 +130,13 @@ def update(_frame: int) -> None:
     for artist in move_artists:
         artist.remove()
     move_artists.clear()
+    while rotations and rotations[0][0] < newest - WINDOW_S:
+        rotations.popleft()
+    for time, degrees in list(rotations):  # copy: the reader thread may append meanwhile
+        move_artists.append(axes.axvline(time, color="black", linewidth=2))
+        move_artists.append(
+            axes.text(time, 0.85, f" {degrees}°", fontweight="bold", transform=axes.get_xaxis_transform())
+        )
     for start, end, kind in detect_moves(times, smooth):
         color = "green" if kind == "UP" else "red"
         move_artists.append(axes.axvspan(start, end, color=color, alpha=0.2))
