@@ -148,11 +148,6 @@ async fn main(spawner: Spawner) {
         // whichever comes first, like waiting on three event flags at once, and tells which
         // one it was (`Either3::First`, `Second` or `Third`).
         match select3(PRESSES.receive(), FLIPS.receive(), MEASUREMENTS.receive()).await {
-            // Both buttons held for 1 s: turn by 90 degrees.
-            Either3::First(Press::BothHeld) => {
-                orientation = orientation.rotate_cw();
-                info!("buttons: rotation {} deg", orientation.degrees());
-            }
             // One button: which one is "next" depends on the orientation. decode() from the
             // ese-ui crate knows that, so after every turn "next" is again the right button
             // (landscape) or the bottom button (portrait).

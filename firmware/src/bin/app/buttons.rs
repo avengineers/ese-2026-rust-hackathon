@@ -7,11 +7,11 @@
 //! It reports the PHYSICAL button (left or right), not "next" or "back". Which one is "next"
 //! depends on the orientation, and only the main logic knows the orientation.
 
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either, select};
 use embassy_rp::{gpio::Input, mode::Async};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Sender};
 use embassy_time::Timer;
-use ese_ui::buttons::{BOTH_WINDOW_MS, DEBOUNCE_MS, ROTATE_HOLD_MS, repeat_delay_ms};
+use ese_ui::buttons::{BOTH_WINDOW_MS, DEBOUNCE_MS, repeat_delay_ms};
 
 /// What the fingers did. `Left` / `Right` come again and again, faster and faster, while the
 /// button is held (hold to repeat).
@@ -21,8 +21,6 @@ pub enum Press {
     Left,
     /// USER2, GPIO 9
     Right,
-    /// Both buttons held for 1 s; comes again every second while they stay held
-    BothHeld,
 }
 
 /// Waits for the buttons and sends each `Press` into the PRESSES queue.
@@ -52,26 +50,13 @@ pub async fn task(
         // `match` on a tuple checks both pins at once (C: nested if/else).
         match (left.is_low(), right.is_low()) {
             (true, true) => {
-                // Both held: report after ROTATE_HOLD_MS, unless a finger is lifted first.
+                // Both pressed: does nothing (only the up-and-down gesture turns the
+                // screen). Wait until BOTH are up, so the last finger is not counted as a
+                // normal press.
                 repeat_count = 0;
-                match select3(
-                    left.wait_for_high(),
-                    right.wait_for_high(),
-                    Timer::after_millis(ROTATE_HOLD_MS),
-                )
-                .await
-                {
-                    // The timer won: held long enough. If still held, the next loop pass
-                    // comes back here and reports again after another ROTATE_HOLD_MS.
-                    Either3::Third(_) => presses.send(Press::BothHeld).await,
-                    // A finger was lifted early: nothing to report. Wait until BOTH are up,
-                    // so the last finger is not counted as a normal press.
-                    _ => {
-                        left.wait_for_high().await;
-                        right.wait_for_high().await;
-                        Timer::after_millis(DEBOUNCE_MS).await;
-                    }
-                }
+                left.wait_for_high().await;
+                right.wait_for_high().await;
+                Timer::after_millis(DEBOUNCE_MS).await;
             }
             // Nothing pressed any more: it was only a bounce.
             (false, false) => repeat_count = 0,
