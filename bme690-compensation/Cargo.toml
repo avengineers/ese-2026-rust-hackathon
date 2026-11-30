@@ -1,0 +1,11 @@
+[package]
+name = "bme690-compensation"
+version = "0.1.0"
+edition = "2024"
+description = "Calibration parsing and integer compensation for the Bosch BME690, free of I/O so it runs in host tests"
+
+[dependencies]
+defmt = { version = "1.2.0", optional = true }
+
+[features]
+defmt = ["dep:defmt"]
