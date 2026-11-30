@@ -9,6 +9,8 @@ edition = "2024"
 embassy-rp = { version = "0.10.0", features = ["rp235xb", "defmt", "unstable-pac", "time-driver", "critical-section-impl", "binary-info", "executor-thread", "executor-interrupt"] }
 embassy-executor = { version = "0.10.0", features = ["defmt"] }
 embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime"] }
+# Channels (fixed-size queues) to pass data between tasks
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
 
 # Logging framework
 defmt = "1.2.0"
@@ -43,3 +45,4 @@ heapless = "0.9"
 embassy-rp = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}
 embassy-executor = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}
 embassy-time = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}
+embassy-sync = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}

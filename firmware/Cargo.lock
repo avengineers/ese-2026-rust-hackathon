@@ -438,6 +438,7 @@ version = "0.8.0"
 source = "git+https://github.com/embassy-rs/embassy.git?rev=2b69fd062148e2b1ec678b04b01499c1af5fd39e#2b69fd062148e2b1ec678b04b01499c1af5fd39e"
 dependencies = [
  "critical-section",
+ "defmt 1.2.0",
  "embedded-io-async 0.7.0",
  "futures-core",
  "futures-sink",
@@ -607,6 +608,7 @@ dependencies = [
  "defmt-rtt",
  "embassy-executor",
  "embassy-rp",
+ "embassy-sync",
  "embassy-time",
  "embedded-graphics",
  "embedded-hal-async",
