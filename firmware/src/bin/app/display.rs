@@ -138,16 +138,27 @@ pub async fn task(
                 .draw(&mut display)
                 .unwrap();
         };
+        // No "%" on the air-quality screen during the warm-up. Implements: FR-11
+        let unit = match view.screen {
+            Screen::AirQuality => air_quality::unit(view.air_quality),
+            _ => view.screen.unit(),
+        };
         if view.orientation.is_portrait() {
-            // Portrait 64 x 128: short title, number, unit on its own line
+            // Portrait 64 x 128: short title, number, unit on its own line.
+            // The big font fits 6 characters; longer text ("warm-up") uses the small one.
+            let value_style = if number.len() > 6 { small } else { big };
             draw_text(view.screen.title_short(), 20, small);
-            draw_text(&number, 60, big);
-            draw_text(view.screen.unit(), 78, small);
+            draw_text(&number, 60, value_style);
+            draw_text(unit, 78, small);
             draw_text(&page, height - 8, small);
         } else {
             // Landscape 128 x 64: number and unit on one line, e.g. "23.45 C"
             let mut value: heapless::String<24> = heapless::String::new();
-            write!(&mut value, "{} {}", number, view.screen.unit()).unwrap();
+            if unit.is_empty() {
+                write!(&mut value, "{}", number).unwrap();
+            } else {
+                write!(&mut value, "{} {}", number, unit).unwrap();
+            }
             draw_text(view.screen.title_long(), 16, small);
             draw_text(&value, 40, big);
             draw_text(&page, 57, small);

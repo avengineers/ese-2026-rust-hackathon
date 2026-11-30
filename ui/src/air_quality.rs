@@ -57,14 +57,25 @@ impl AirQualityIndex {
     }
 }
 
-/// The index as short text for the display: "87" (percent), "warm" in the warm-up, "--"
-/// without a gas value. Fits the portrait layout (6 big characters).
+/// The index as short text for the display: "87" (percent), "warm-up" in the warm-up, "--"
+/// without a gas value. "warm-up" is too wide for the big font in portrait (6 characters);
+/// the firmware draws it in the small font there.
 /// Implements: FR-11
 pub fn write_text(out: &mut impl core::fmt::Write, quality: AirQuality) -> core::fmt::Result {
     match quality {
         AirQuality::Percent(p) => write!(out, "{}", p),
-        AirQuality::WarmingUp => out.write_str("warm"),
+        AirQuality::WarmingUp => out.write_str("warm-up"),
         AirQuality::Unknown => out.write_str("--"),
+    }
+}
+
+/// Unit for the index: "%" only when there is a percent value, nothing during the
+/// warm-up or without a gas value (so the display shows "warm-up", not "warm-up %").
+/// Implements: FR-11
+pub fn unit(quality: AirQuality) -> &'static str {
+    match quality {
+        AirQuality::Percent(_) => "%",
+        AirQuality::WarmingUp | AirQuality::Unknown => "",
     }
 }
 
@@ -162,7 +173,7 @@ mod tests {
         let cases = [
             (AirQuality::Percent(100), "100"),
             (AirQuality::Percent(7), "7"),
-            (AirQuality::WarmingUp, "warm"),
+            (AirQuality::WarmingUp, "warm-up"),
             (AirQuality::Unknown, "--"),
         ];
 
@@ -175,8 +186,17 @@ mod tests {
 
         // Assert
         assert_eq!(texts, cases.map(|(_, text)| text.to_string()));
-        // Portrait fits 6 big characters
-        assert!(texts.iter().all(|t| t.len() <= 6));
+        // Percent values fit 6 big characters (portrait); "warm-up" fits 9 small ones
+        assert!(texts[..2].iter().all(|t| t.len() <= 6));
+        assert!(texts.iter().all(|t| t.len() <= 9));
+    }
+
+    /// Verifies: FR-11
+    #[test]
+    fn percent_sign_only_with_a_percent_value() {
+        assert_eq!(unit(AirQuality::Percent(87)), "%");
+        assert_eq!(unit(AirQuality::WarmingUp), "");
+        assert_eq!(unit(AirQuality::Unknown), "");
     }
 
     /// Verifies: FR-11

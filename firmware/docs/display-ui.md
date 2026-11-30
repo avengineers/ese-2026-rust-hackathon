@@ -26,7 +26,7 @@ used in any orientation.
 | FR-8 | The shown value refreshes every second without a button press |
 | FR-9 | Button bounce must not cause extra steps; pressing both buttons must not cause a step |
 | FR-10 | The RGB LED rates the shown value: green = good, yellow = borderline, red = bad; blue = info, not rated (pressure, gas heater not stable, air quality warming up, About screen); off after a failed measurement |
-| FR-11 | The Air quality screen shows the gas resistance in percent of the highest one since the warm-up (100 % = cleanest air since power-on); during the first 5 minutes after power-on it shows `warm`, without a gas value `--` |
+| FR-11 | The Air quality screen shows the gas resistance in percent of the highest one since the warm-up (100 % = cleanest air since power-on); during the first 5 minutes after power-on it shows `warm-up` (the `app` program without `%`), without a gas value `--` |
 | FR-12 | LEDs 5–10 of the LED strip show the shown value as a level bar: more LEDs = higher value within its range; empty on the About screen, while the gas heater isn't stable, while the air-quality index warms up and after a failed measurement; the bar fills from the viewer's left (landscape) or bottom (portrait); LED 4 stays dark as a gap |
 | FR-13 | LEDs 1–3 of the LED strip show the current screen number in binary, most significant bit first (1 = 001 … 6 = 110), dimmed so they read as a label next to the bar |
 | NFR-1 | No heap, no floating point (`no_std`, fixed-point integers) |
@@ -36,7 +36,7 @@ used in any orientation.
 All values come from one BME690 forced-mode measurement (`bme.measure()`, from the
 `bme690-compensation` work). Shown as: temperature 2 decimals (°C), humidity 1 decimal (%),
 pressure 1 decimal (hPa), gas whole kOhm (`--` while the heater isn't stable yet), air
-quality whole percent (`warm` in the first 5 minutes).
+quality whole percent (`warm-up` in the first 5 minutes; the `app` program leaves out the `%` there).
 
 ## 3. User guide
 
@@ -56,7 +56,7 @@ The RGB LED shows how good the value on the screen is:
 | Humidity | 40–60 % | 30–40 / 60–70 % | otherwise | — |
 | Pressure | — | — | — | blue (weather, not room air) |
 | Gas | > 50 kOhm | 10–50 kOhm | < 10 kOhm | blue while `--` |
-| Air quality | ≥ 80 % | 50–79 % | < 50 % | blue while `warm` or `--` |
+| Air quality | ≥ 80 % | 50–79 % | < 50 % | blue while `warm-up` or `--` |
 | About | — | — | — | blue (info) |
 
 The LED strip (10 single-color blue LEDs) works without the display (`ui/src/bar.rs`):
@@ -262,7 +262,7 @@ cargo test
 
 `ui/` lives outside `firmware/`, so it isn't affected by the firmware's RP2354 target and
 builds for your PC (same convention as `bme690-compensation/`).
-57 tests in the `ese-ui` crate:
+58 tests in the `ese-ui` crate:
 
 | Module | What is tested | Requirements |
 |---|---|---|
@@ -272,7 +272,7 @@ builds for your PC (same convention as `bme690-compensation/`).
 | `format` | positive, negative (`-0.05`), zero, extreme values (`i32::MIN/MAX`), typical temperatures fit portrait width | FR-6, NFR-1 |
 | `rating` | temperature, humidity, gas and air-quality bands including the exact limits, every screen has a rating, all colors distinct and "off" is dark, yellow uses dimmed green | FR-10, FR-11 |
 | `bar` | layout 3 + gap + 6 LEDs, gap always dark, binary LEDs dimmed but visible, screen numbers in binary MSB first, every screen has its own non-zero code, code is shown in every orientation, level clamped to 0..6, rounds to the nearest LED, never drops when the value rises, typical values give half a bar, empty bar for About/errors/unstable gas/air-quality warm-up, exact number of bar LEDs lit, one solid block from one end, upside down fills from the other end, code and bar never affect each other | FR-12, FR-13 |
-| `air_quality` | warm-up until 5 min, first reading after it is 100 %, percent of the highest since warm-up, a new highest is 100 %, warm-up readings don't count, missing gas is unknown, rounding at the largest resistance, short text fits portrait | FR-11 |
+| `air_quality` | warm-up until 5 min, first reading after it is 100 %, percent of the highest since warm-up, a new highest is 100 %, warm-up readings don't count, missing gas is unknown, rounding at the largest resistance, short text fits portrait, `%` only with a percent value | FR-11 |
 
 ### 6.2 Manual tests on the board
 
@@ -293,7 +293,7 @@ and watch the RTT log in the terminal.
 | M10 | In each orientation, press the right/bottom button | Goes to the next screen | FR-7 |
 | M11 | In portrait and landscape, visit all screens | No text cut off at the border | FR-6 |
 | M12 | Visit all screens; then breathe on the sensor on the Humidity screen | LED color matches the table in section 3 for each screen; humidity LED turns yellow/red as the value rises | FR-10 |
-| M13 | Power up, go to Air quality; wait 5 minutes; then breathe on the sensor for a few seconds | `warm` with a blue LED for 5 minutes, then about 100 % (green); the breath pushes it down (yellow or red), then it recovers within a minute | FR-10, FR-11 |
+| M13 | Power up, go to Air quality; wait 5 minutes; then breathe on the sensor for a few seconds | `warm-up` with a blue LED for 5 minutes (`app`: no `%`), then about 100 % (green); the breath pushes it down (yellow or red), then it recovers within a minute | FR-10, FR-11 |
 | M14 | Visit all screens; on the Temperature screen breathe on the sensor; rotate the board to 180° and 90° | LED 4 always dark; About shows no bar; temperature bar grows by about 1 LED; bar (LEDs 5–10) always grows from the viewer's left / bottom | FR-12 |
 | M15 | Step through all 6 screens with "next"; watch the RGB LED at the same time | LEDs 1–3 show 001, 010, 011, 100, 101, 110 (then 001 again), clearly dimmer than the bar; RGB LED colors unchanged | FR-10, FR-13 |
 
@@ -327,7 +327,7 @@ Requirement → code that implements it → tests that verify it.
 | FR-8 | `buttons.rs`: `REFRESH_MS`; `display.rs`: steps 1 and 3 | `values_refresh_at_least_every_second` | M2 |
 | FR-9 | `buttons.rs`: `DEBOUNCE_MS`, `BOTH_WINDOW_MS`, `decode`; `display.rs`: step 4, both-held branch | `both_and_none_ignore_orientation`, `timing_values_are_sane` | M6, M7 |
 | FR-10 | `rating.rs`: `rate`, `rate_temperature`, `rate_humidity`, `rate_gas`, `rate_air_quality`, `Rating::rgb_percent`, `YELLOW_GREEN_PERCENT`; `display.rs`: step 2b (PWM) | `temperature_bands_and_limits`, `humidity_bands_and_limits`, `gas_higher_resistance_is_better`, `air_quality_bands_and_limits`, `every_screen_has_a_rating`, `colors_are_distinct_and_off_is_dark`, `yellow_has_dimmed_green` | M12, M13 |
-| FR-11 | `air_quality.rs`: `AirQualityIndex::update`, `write_text`; `screen.rs`: `Screen::AirQuality`; `rating.rs`: `rate_air_quality`; `display.rs` and `app/main.rs`, `app/display.rs`: feed and show the index | `reports_warming_up_until_five_minutes_after_power_on`, `first_reading_after_warm_up_is_100_percent`, `shows_the_reading_relative_to_the_highest_since_warm_up`, `a_new_highest_reading_is_100_percent`, `readings_during_the_warm_up_do_not_set_the_baseline`, `a_missing_gas_value_after_warm_up_is_unknown`, `rounds_down_and_handles_the_largest_resistance`, `writes_percent_warm_up_and_unknown_as_short_text`, `air_quality_bands_and_limits`, `next_walks_forward_and_wraps` | M13 |
+| FR-11 | `air_quality.rs`: `AirQualityIndex::update`, `write_text`, `unit`; `screen.rs`: `Screen::AirQuality`; `rating.rs`: `rate_air_quality`; `display.rs` and `app/main.rs`, `app/display.rs`: feed and show the index | `reports_warming_up_until_five_minutes_after_power_on`, `first_reading_after_warm_up_is_100_percent`, `shows_the_reading_relative_to_the_highest_since_warm_up`, `a_new_highest_reading_is_100_percent`, `readings_during_the_warm_up_do_not_set_the_baseline`, `a_missing_gas_value_after_warm_up_is_unknown`, `rounds_down_and_handles_the_largest_resistance`, `writes_percent_warm_up_and_unknown_as_short_text`, `percent_sign_only_with_a_percent_value`, `air_quality_bands_and_limits`, `next_walks_forward_and_wraps` | M13 |
 | FR-12 | `bar.rs`: `level`, `level_for`, `pattern`, `GAP_LED`; `display.rs`: step 2c (strip GPIOs); `app/main.rs` (pattern), `app/led.rs` (strip GPIOs) | `layout_is_three_binary_leds_a_gap_and_a_six_led_bar`, `gap_is_always_dark`, `level_is_clamped_to_the_bar`, `level_rounds_to_the_nearest_led`, `level_never_decreases_when_the_value_rises`, `typical_values_give_about_half_a_bar`, `empty_bar_for_about_errors_and_unstable_gas`, `bar_lights_exactly_the_requested_number`, `bar_is_one_solid_block_from_one_end_of_the_bar`, `upside_down_fills_the_bar_from_the_other_end`, `screen_code_and_bar_never_affect_each_other` | M14 |
 | FR-13 | `bar.rs`: `screen_bits`, `pattern`, `SCREEN_LED_BRIGHTNESS_PERCENT`; `display.rs`: step 2c (PWM slices 1 and 2); `app/main.rs`, `app/led.rs` (PWM slices 1 and 2) | `screen_numbers_in_binary_msb_first`, `every_screen_has_its_own_non_zero_code`, `pattern_starts_with_the_screen_code_in_every_orientation`, `binary_leds_are_dimmed_but_visible`, `layout_is_three_binary_leds_a_gap_and_a_six_led_bar`, `gap_is_always_dark`, `screen_code_and_bar_never_affect_each_other` | M15 |
 | NFR-1 | `lib.rs`: `no_std`; `format.rs`: `write_hundredths` | `positive_values`, `negative_values_keep_their_sign`, `extreme_values_do_not_panic` | I2 |
