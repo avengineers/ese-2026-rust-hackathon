@@ -5,7 +5,7 @@
 
 use cortex_m::asm::wfi;
 use embassy_executor::Spawner;
-use embassy_rp::{bind_interrupts, i2c, peripherals::I2C1};
+use embassy_rp::{bind_interrupts, i2c, peripherals::I2C0, peripherals::I2C1};
 use embedded_graphics::{
     Drawable as _,
     geometry::Dimensions as _,
@@ -19,12 +19,17 @@ use ssd1306::{
     size::DisplaySize128x64,
 };
 
-use defmt::*;
+use core::fmt::Write;
+
+use defmt::info;
 use defmt_rtt as _;
 use panic_probe as _;
 
+use ese_2026_firmware::bme690;
+
 bind_interrupts!(struct Irqs {
     I2C1_IRQ => i2c::InterruptHandler<I2C1>;
+    I2C0_IRQ => i2c::InterruptHandler<I2C0>;
 });
 
 #[embassy_executor::main(
@@ -63,10 +68,22 @@ async fn main(_spawner: Spawner) {
         .draw(&mut display)
         .unwrap();
 
+    let sda_gas = p.PIN_4;
+    let scl_gas = p.PIN_5;
+
+    info!("set up i2c");
+    let i2c_gas = i2c::I2c::new(p.I2C0, scl_gas, sda_gas, Irqs, i2c::Config::default());
+
+    let mut bme = bme690::BME690::new(i2c_gas);
+    bme.init().await;
+
+    let t = bme.read_temperature().await.unwrap();
+
     // Zentrierten Text zeichnen
-    let text = "ESE Kongress 2026";
+    let mut text: heapless::String<32> = heapless::String::new(); 
+    write!(&mut text, "Temperature: {}.{:02} degC", t / 100, (t % 100).abs()).unwrap();
     Text::with_alignment(
-        text,
+        &text,
         display.bounding_box().center(),
         character_style,
         Alignment::Center,

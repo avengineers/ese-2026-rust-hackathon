@@ -30,6 +30,9 @@ ssd1306 = { version = "0.10.0", features = ["async"] }
 # Embedded no_std graphics framework
 embedded-graphics = { version = "0.8.2", features = ["defmt"] }
 
+# Fixed-capacity String/Vec without heap allocation (for formatting text in no_std)
+heapless = "0.9"
+
 # Overwriting the published crate versions from crates.io with a specific commit from the git repo
 # Background: embassy has some huge crates because it builds hardware abstraction layers (HALs) for
 # hundreds of different microcontrollers. Generating the documentation alone generates big load on
