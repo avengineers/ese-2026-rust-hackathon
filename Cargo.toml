@@ -1,0 +1,7 @@
+# Host-side crates: `cargo test` here runs the tests of all of them on your computer.
+# firmware/ builds only for the RP2354 and stays outside this workspace: build and flash it
+# from its own folder.
+[workspace]
+resolver = "3"
+members = ["bme690-compensation", "ui"]
+exclude = ["firmware"]

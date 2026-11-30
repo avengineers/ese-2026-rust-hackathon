@@ -1,5 +1,0 @@
-# Same toolchain as the firmware. No target here: this crate's tests build for the host.
-[toolchain]
-channel = "1.100.0"
-components = ["rustfmt", "clippy", "rust-analyzer"]
-profile = "minimal"
