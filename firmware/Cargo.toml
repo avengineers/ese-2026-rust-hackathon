@@ -30,6 +30,10 @@ ssd1306 = { version = "0.10.0", features = ["async"] }
 # Embedded no_std graphics framework
 embedded-graphics = { version = "0.8.2", features = ["defmt"] }
 
+# BME690 calibration parsing and compensation. It lives outside the firmware so its tests
+# build for the host: run `cargo test` in ../bme690-compensation
+bme690-compensation = { path = "../bme690-compensation", features = ["defmt"] }
+
 # Overwriting the published crate versions from crates.io with a specific commit from the git repo
 # Background: embassy has some huge crates because it builds hardware abstraction layers (HALs) for
 # hundreds of different microcontrollers. Generating the documentation alone generates big load on
