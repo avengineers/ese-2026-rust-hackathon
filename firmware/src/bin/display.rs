@@ -5,10 +5,10 @@
 
 use cortex_m::asm::wfi;
 use embassy_executor::Spawner;
-use embassy_rp::{bind_interrupts, i2c, peripherals::I2C1};
+use embassy_rp::{bind_interrupts, i2c, peripherals::I2C0, peripherals::I2C1};
 use embedded_graphics::{
     Drawable as _,
-    geometry::Dimensions as _,
+    geometry::{Dimensions as _, Point},
     mono_font::{MonoTextStyle, ascii::FONT_6X10},
     pixelcolor::BinaryColor,
     primitives::{Primitive as _, PrimitiveStyleBuilder, StrokeAlignment},
@@ -19,12 +19,17 @@ use ssd1306::{
     size::DisplaySize128x64,
 };
 
-use defmt::*;
+use core::fmt::Write;
+
+use defmt::info;
 use defmt_rtt as _;
 use panic_probe as _;
 
+use ese_2026_firmware::bme690;
+
 bind_interrupts!(struct Irqs {
     I2C1_IRQ => i2c::InterruptHandler<I2C1>;
+    I2C0_IRQ => i2c::InterruptHandler<I2C0>;
 });
 
 #[embassy_executor::main(
@@ -63,11 +68,39 @@ async fn main(_spawner: Spawner) {
         .draw(&mut display)
         .unwrap();
 
-    // Zentrierten Text zeichnen
-    let text = "ESE Kongress 2026";
+    let sda_gas = p.PIN_4;
+    let scl_gas = p.PIN_5;
+
+    info!("set up i2c");
+    let i2c_gas = i2c::I2c::new(p.I2C0, scl_gas, sda_gas, Irqs, i2c::Config::default());
+
+    let mut bme = bme690::BME690::new(i2c_gas);
+    bme.init().await.unwrap();
+
+    let m = bme.measure(Some(bme690::Heater::DEFAULT)).await.unwrap();
+    let t = m.temperature_centi_celsius;
+
+    // Zentrierten Text zeichnen, eine Zeile je Messwert
+    let mut text: heapless::String<96> = heapless::String::new();
+    write!(
+        &mut text,
+        "T {}.{:02} degC\nP {}.{:02} hPa\nH {}.{:01} %",
+        t / 100,
+        (t % 100).abs(),
+        m.pressure_pa / 100,
+        m.pressure_pa % 100,
+        m.humidity_milli_percent / 1000,
+        m.humidity_milli_percent % 1000 / 100,
+    )
+    .unwrap();
+    match m.gas_resistance_ohm {
+        Some(r) => write!(&mut text, "\nGas {} kOhm", r / 1000).unwrap(),
+        None => write!(&mut text, "\nGas -").unwrap(),
+    }
     Text::with_alignment(
-        text,
-        display.bounding_box().center(),
+        &text,
+        // Four 10 px lines: lift the first baseline so the block sits in the middle
+        display.bounding_box().center() - Point::new(0, 12),
         character_style,
         Alignment::Center,
     )

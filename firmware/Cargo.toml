@@ -30,6 +30,9 @@ ssd1306 = { version = "0.10.0", features = ["async"] }
 # Embedded no_std graphics framework
 embedded-graphics = { version = "0.8.2", features = ["defmt"] }
 
+# Fixed-capacity String/Vec without heap allocation (for formatting text in no_std)
+heapless = "0.9"
+
 # BME690 calibration parsing and compensation. It lives outside the firmware so its tests
 # build for the host: run `cargo test` in ../bme690-compensation
 bme690-compensation = { path = "../bme690-compensation", features = ["defmt"] }
