@@ -1,0 +1,9 @@
+[package]
+name = "ese-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Hardware-independent UI logic for the ESE 2026 board: screens, buttons, orientation, number formatting"
+
+# No dependencies on purpose: this crate is pure logic, so it compiles both for the
+# RP2354 (as part of the firmware) and for your laptop (to run the unit tests).
+[dependencies]

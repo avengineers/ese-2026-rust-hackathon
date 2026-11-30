@@ -1,0 +1,297 @@
+# Display UI: screens, buttons and rotation
+
+Firmware program: `firmware/src/bin/display.rs` · UI logic crate: `ui/` (`ese-ui`, at the repo root)
+Paths below: `src/...` is inside `firmware/`, `ui/...` and `bme690-compensation/...` are at the repo root.
+Run on the board: `cargo run --bin display` (from `firmware/`)
+Run the unit tests: `cd ui && cargo test` (and `cd bme690-compensation && cargo test` for the sensor math)
+
+## 1. Overview
+
+The display program shows the sensor readings of the ESE 2026 board on the
+128 × 64 px OLED, one value per screen. The two user buttons switch between
+screens, and the screen can be turned in all four directions so the board can be
+used in any orientation.
+
+## 2. Requirements
+
+| ID | Requirement |
+|---|---|
+| FR-1 | Show 5 screens: Temperature, Humidity, Pressure, Gas, About |
+| FR-2 | The "next" button goes to the next screen; after the last comes the first |
+| FR-3 | The "back" button goes to the previous screen; before the first comes the last |
+| FR-4 | Holding a button keeps stepping. The first step stays long enough to read, then it speeds up the longer the button is held |
+| FR-5 | Holding both buttons for 1 s turns the screen 90° clockwise; holding longer keeps turning |
+| FR-6 | In every orientation the layout fits the screen (landscape 128 × 64, portrait 64 × 128) |
+| FR-7 | In every orientation "next" is the button on the right (landscape) or at the bottom (portrait) |
+| FR-8 | The shown value refreshes every second without a button press |
+| FR-9 | Button bounce must not cause extra steps; pressing both buttons must not cause a step |
+| NFR-1 | No heap, no floating point (`no_std`, fixed-point integers) |
+| NFR-2 | The CPU sleeps while waiting (interrupt-driven, no busy polling) |
+| NFR-3 | UI logic is testable on a PC without hardware |
+
+All values come from one BME690 forced-mode measurement (`bme.measure()`, from the
+`bme690-compensation` work). Shown as: temperature 2 decimals (°C), humidity 1 decimal (%),
+pressure 1 decimal (hPa), gas whole kOhm (`--` while the heater isn't stable yet).
+
+## 3. User guide
+
+| Action | Result |
+|---|---|
+| Tap "next" (normally RIGHT, USER2) | next screen |
+| Tap "back" (normally LEFT, USER1) | previous screen |
+| Hold one button | keeps stepping: 1 s, then 0.8 s, 0.5 s, 0.2 s, finally 0.1 s per screen |
+| Hold both buttons 1 s | screen turns 90° clockwise |
+| Keep holding both | turns again every second; release when upright |
+
+## 4. Architecture
+
+The code is split into layers. Only the top layer knows about hardware timing and
+pins; the decisions live in a separate, hardware-independent crate.
+
+```mermaid
+flowchart TB
+    subgraph APP["Application: src/bin/display.rs"]
+        LOOP["Main loop<br/>read → draw → wait → decide"]
+    end
+
+    subgraph UI["UI logic: ui/ at repo root (ese-ui crate, no dependencies, unit-tested)"]
+        SCREEN["screen.rs<br/>Screen enum, next/prev, titles, units"]
+        BUTTONS["buttons.rs<br/>decode(), repeat_delay_ms(), timing constants"]
+        ORIENT["orientation.rs<br/>Orientation, rotate_cw(), button mapping"]
+        FORMAT["format.rs<br/>write_hundredths()"]
+    end
+
+    subgraph DRV["Drivers"]
+        BME["src/bme690.rs + bme690-compensation/<br/>BME690 driver (all values)"]
+        SSD["ssd1306 + embedded-graphics<br/>display driver, fonts, shapes"]
+        HAL["embassy-rp<br/>GPIO, I2C, interrupts"]
+        TIME["embassy-time / embassy-futures<br/>Timer, select"]
+    end
+
+    subgraph HW["Hardware: RP2354 board"]
+        B1["USER1 / GPIO8"]
+        B2["USER2 / GPIO9"]
+        SENS["BME690<br/>I2C0: GPIO4/5"]
+        OLED["SSD1306 OLED<br/>I2C1: GPIO26/27"]
+    end
+
+    LOOP --> SCREEN & BUTTONS & ORIENT & FORMAT
+    LOOP --> BME & SSD & HAL & TIME
+    BME --> HAL
+    SSD --> HAL
+    HAL --> B1 & B2 & SENS & OLED
+```
+
+### File map
+
+| File | Responsibility |
+|---|---|
+| `src/bin/display.rs` | Hardware setup, main loop, drawing, waiting on buttons/timers |
+| `src/bme690.rs` | BME690 sensor driver (shared library, used by several programs) |
+| `ui/src/screen.rs` | Which screens exist, their order, titles and units |
+| `ui/src/buttons.rs` | What a button combination means; all timing values |
+| `ui/src/orientation.rs` | The 4 orientations and which button is "next" in each |
+| `ui/src/format.rs` | Fixed-point number to text (`2345` → `"23.45"`) |
+| `bme690-compensation/` | BME690 calibration + compensation math, host-tested (separate team work) |
+| `ui/rust-toolchain.toml` | Same compiler as the firmware, but no RP2354 target: `cargo test` in `ui/` builds for the PC (same setup as `bme690-compensation/`) |
+
+## 5. Design
+
+### 5.1 Main loop
+
+One async task runs everything. It sleeps in `select3`/`select` until a button
+interrupt or a timer wakes it.
+
+```mermaid
+flowchart TD
+    A["Measure all values<br/>(BME690 forced mode, ~150 ms)"] --> B["Draw: clear buffer, border,<br/>title, value, page '1/5'"]
+    B --> C["flush() → display"]
+    C --> D{"select3:<br/>left low / right low / 1 s"}
+    D -- "1 s timeout" --> A
+    D -- "button down" --> E["Wait 100 ms (fresh press)<br/>or 30 ms (repeating)"]
+    E --> F["decode(left, right, orientation)"]
+    F -- "None" --> A
+    F -- "Next / Back" --> G["screen = next() / prev()"]
+    G --> H{"select: released /<br/>repeat_delay_ms(count)"}
+    H -- "released" --> I["debounce 30 ms, count = 0"] --> A
+    H -- "still held" --> A
+    F -- "Both" --> J{"select3: left up / right up / 1 s"}
+    J -- "1 s held" --> K["orientation.rotate_cw()<br/>display.set_rotation()"] --> A
+    J -- "lifted early" --> L["wait until both up, debounce"] --> A
+```
+
+### 5.2 Button behaviour as a state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Settling: a button goes low
+    Idle --> Idle: 1 s timeout (redraw)
+    Settling --> Idle: nothing pressed (bounce)
+    Settling --> Stepping: one button
+    Settling --> BothHeld: both buttons
+    Stepping --> Stepping: still held after repeat delay (step again, faster)
+    Stepping --> Idle: released
+    BothHeld --> BothHeld: held 1 s (rotate 90°)
+    BothHeld --> WaitRelease: one finger lifted
+    WaitRelease --> Idle: both released
+```
+
+### 5.3 Timing
+
+All values are in `ui/src/buttons.rs`.
+
+| Constant | Value | Purpose |
+|---|---|---|
+| `DEBOUNCE_MS` | 30 ms | let contacts settle after press/release |
+| `BOTH_WINDOW_MS` | 100 ms | time for the second finger to land before deciding "one or both" |
+| `ROTATE_HOLD_MS` | 1000 ms | hold both this long to rotate |
+| `REFRESH_MS` | 1000 ms | redraw interval without input |
+| `repeat_delay_ms(n)` | 1000 → 800 → 500 → 200 → 100 ms | hold-to-repeat with acceleration (n = steps so far) |
+
+### 5.4 Layouts
+
+```
+Landscape (0° / 180°), 128 × 64        Portrait (90° / 270°), 64 × 128
+┌───────────────────┐                  ┌────────┐
+│    Temperature    │ y=16 small       │  Temp  │ y=20 small (short title)
+│     23.45 C       │ y=40 big         │ 23.45  │ y=60 big (number)
+│        1/5        │ y=57 small       │   C    │ y=78 small (unit)
+└───────────────────┘                  │  1/5   │ y=120 small
+                                       └────────┘
+```
+
+Size limits (3 px border on each side): small font 6 px wide, big font 9 px wide.
+Landscape fits 20 small / 13 big characters, portrait 9 small / 6 big characters.
+Unit tests check that all titles and typical temperatures fit.
+
+### 5.5 Orientation and button mapping
+
+| Orientation | USER1 (GPIO8) | USER2 (GPIO9) | Layout |
+|---|---|---|---|
+| 0° | back | next | landscape |
+| 90° | next | back | portrait |
+| 180° | next | back | landscape |
+| 270° | back | next | portrait |
+
+The board has no orientation sensor, so the user picks the orientation with the
+both-buttons gesture. The rotation itself is done by the SSD1306 driver
+(`set_rotation`), which also swaps the reported width/height; the layout reads
+the size from `display.bounding_box()`.
+
+### 5.6 Design decisions
+
+| Decision | Why |
+|---|---|
+| UI logic in a separate crate without dependencies | Can be compiled and unit-tested on the PC; firmware stays focused on hardware |
+| Own `Orientation` enum instead of the driver's `DisplayRotation` | Keeps `ese-ui` independent of the display driver |
+| `Screen` as an enum instead of an index | The compiler checks every screen is handled in every `match`; no invalid index |
+| One task with `select` instead of several tasks | Only one thing happens at a time here; simpler, no shared state |
+| Wait for button **level** (`wait_for_low`) instead of **edge** | A held button returns immediately, which gives hold-to-repeat for free |
+| 100 ms window before deciding one vs. both | Prevents an accidental step when pressing both |
+| Wait until both buttons are released after the gesture | Prevents the last finger from counting as a step |
+| Fixed-point integers (1/100 °C) | No floating point needed on the MCU; exact and fast |
+| `heapless::String` for text | Fixed size on the stack, no heap allocator in `no_std` |
+
+## 6. Testing
+
+### 6.1 Unit tests (PC, no hardware)
+
+```bash
+cd ui
+cargo test
+```
+
+`ui/` lives outside `firmware/`, so it isn't affected by the firmware's RP2354 target and
+builds for your PC (same convention as `bme690-compensation/`).
+27 tests in the `ese-ui` crate:
+
+| Module | What is tested | Requirements |
+|---|---|---|
+| `screen` | next/prev wrap around, next∘prev = identity, one full round visits all, 1-based numbers, titles fit both layouts | FR-1, FR-2, FR-3, FR-6 |
+| `buttons` | decode in normal and upside-down orientation, both/none independent of orientation, the two buttons always do opposite things, repeat delay never grows, readable first step, minimum delay, timing constants consistent, refresh interval | FR-4, FR-5, FR-7, FR-8, FR-9 |
+| `orientation` | 4 turns return to start, each turn adds 90°, portrait only at 90°/270°, opposite orientations swap the buttons | FR-5, FR-6, FR-7 |
+| `format` | positive, negative (`-0.05`), zero, extreme values (`i32::MIN/MAX`), typical temperatures fit portrait width | FR-6, NFR-1 |
+
+### 6.2 Manual tests on the board
+
+These need the real hardware (buttons, display, timing). Run `cargo run --bin display`
+and watch the RTT log in the terminal.
+
+| # | Steps | Expected | Verifies |
+|---|---|---|---|
+| M1 | Power up | Screen "Temperature", plausible value, "1/5" | FR-1 |
+| M2 | Breathe on the sensor, wait | Temperature rises within a few seconds | FR-8 |
+| M3 | Tap next 5 times | 2/5 … 5/5, then 1/5; log `NEXT -> screen n` | FR-1, FR-2 |
+| M4 | Tap back at 1/5 | 5/5 | FR-3 |
+| M5 | Hold next for 10 s | Steps slowly at first, then faster | FR-4 |
+| M6 | Tap quickly 10 times | Exactly 10 steps, no doubles | FR-9 |
+| M7 | Press both briefly (< 1 s) | No step, no rotation | FR-5, FR-9 |
+| M8 | Hold both 1 s | Rotates to 90°, portrait layout, log `rotation 90 deg` | FR-5, FR-6 |
+| M9 | Keep holding both | 180°, 270°, 0° every second | FR-5 |
+| M10 | In each orientation, press the right/bottom button | Goes to the next screen | FR-7 |
+| M11 | In portrait and landscape, visit all screens | No text cut off at the border | FR-6 |
+
+Inspections (checked by reading code or running a command, not by using the board):
+
+| # | Check | Expected | Verifies |
+|---|---|---|---|
+| I1 | Every wait in the main loop of `display.rs` is an `.await` on a pin or timer | No busy loops; CPU sleeps between events | NFR-2 |
+| I2 | `cargo build --bins` in `firmware/` and `cargo test` in `ui/` | Firmware builds as `no_std` without a heap; tests run on the PC | NFR-1, NFR-3 |
+
+### 6.3 Not covered by automated tests
+
+- Drawing and real pixel positions (needs the display)
+- Button timing, debouncing and interrupts (needs real buttons)
+- The BME690 I2C driver (`src/bme690.rs`); its compensation math is tested separately
+  in `bme690-compensation/tests/` (not part of this document's traceability)
+
+### 6.4 Traceability matrix
+
+Requirement → code that implements it → tests that verify it.
+
+| Req | Implemented in | Unit tests | Manual / inspection |
+|---|---|---|---|
+| FR-1 | `screen.rs`: `Screen`; `display.rs`: step 1 | `going_round_once_visits_every_screen`, `numbers_are_one_based` | M1, M3 |
+| FR-2 | `screen.rs`: `next`; `display.rs`: one-button branch | `next_walks_forward_and_wraps`, `next_then_prev_returns_to_start_for_every_screen`, `going_round_once_visits_every_screen` | M3 |
+| FR-3 | `screen.rs`: `prev`; `display.rs`: one-button branch | `prev_walks_back_and_wraps_without_underflow`, `next_then_prev_returns_to_start_for_every_screen` | M4 |
+| FR-4 | `buttons.rs`: `repeat_delay_ms`; `display.rs`: one-button branch | `repeat_gets_faster_and_never_slower`, `repeat_has_readable_start_and_a_minimum` | M5 |
+| FR-5 | `orientation.rs`: `rotate_cw`; `buttons.rs`: `ROTATE_HOLD_MS`, `decode`; `display.rs`: both-held branch, `to_display_rotation` | `four_turns_return_to_start`, `each_turn_adds_90_degrees`, `both_and_none_ignore_orientation`, `timing_values_are_sane` | M7, M8, M9 |
+| FR-6 | `screen.rs`: `title_long`, `title_short`; `orientation.rs`: `is_portrait`; `display.rs`: step 2 | `short_titles_fit_portrait_width`, `long_titles_fit_landscape_width`, `portrait_only_at_90_and_270`, `typical_temperatures_fit_portrait_width` | M8, M11 |
+| FR-7 | `orientation.rs`: `left_button_is_next`; `buttons.rs`: `decode` | `decode_normal_orientation`, `decode_upside_down_swaps_buttons`, `each_button_does_the_opposite_of_the_other`, `opposite_orientations_have_opposite_button_mapping`, `normal_orientation_has_right_button_as_next` | M10 |
+| FR-8 | `buttons.rs`: `REFRESH_MS`; `display.rs`: steps 1 and 3 | `values_refresh_at_least_every_second` | M2 |
+| FR-9 | `buttons.rs`: `DEBOUNCE_MS`, `BOTH_WINDOW_MS`, `decode`; `display.rs`: step 4, both-held branch | `both_and_none_ignore_orientation`, `timing_values_are_sane` | M6, M7 |
+| NFR-1 | `lib.rs`: `no_std`; `format.rs`: `write_hundredths` | `positive_values`, `negative_values_keep_their_sign`, `extreme_values_do_not_panic` | I2 |
+| NFR-2 | `display.rs`: step 3 | — | I1 |
+| NFR-3 | `lib.rs` (crate without hardware dependencies) | the whole `ese-ui` test suite | I2 |
+
+### 6.5 How traceability is kept up to date
+
+Convention (plain text, no tools needed):
+
+- Code that implements a requirement gets a comment `Implements: FR-x` (several IDs separated by commas)
+- Every unit test gets a doc comment `/// Verifies: FR-x` above `#[test]`
+- Manual tests and inspections list their IDs in the "Verifies" column above
+- New requirement: add a row to section 2 **and** to the matrix in 6.4
+
+Check that nothing is missing:
+
+```bash
+cd firmware
+./scripts/check-traceability.sh
+```
+
+The script reads the requirement IDs from section 2 and fails if a requirement has
+no `Implements:` tag, has no unit or manual test, or if a tag points to an ID that
+doesn't exist. It only uses `grep`, so it needs nothing installed (on Windows, run
+it in Git Bash).
+
+## 7. Limitations and future work
+
+- Every redraw does a full measurement with the gas heater on (~150 ms); the heater
+  slightly warms the sensor, so temperature reads a bit above room temperature
+- No automatic orientation: an accelerometer on the expansion header could call
+  `set_rotation` automatically
+- The portrait button mapping assumes the driver rotates clockwise; verify with M10
+- Orientation is not saved; after a reset it starts at 0°
+- LED strip / RGB LED air-quality indication is not part of this program yet
