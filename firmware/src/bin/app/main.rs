@@ -184,6 +184,7 @@ async fn main(spawner: Spawner) {
                 &rating::Values {
                     temperature_centi_celsius: m.temperature_centi_celsius,
                     humidity_milli_percent: m.humidity_milli_percent,
+                    pressure_pa: m.pressure_pa,
                     gas_resistance_ohm: m.gas_resistance_ohm,
                     air_quality,
                 },

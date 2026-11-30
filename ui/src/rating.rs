@@ -114,6 +114,8 @@ pub fn rate_air_quality(quality: AirQuality) -> Rating {
 pub struct Values {
     pub temperature_centi_celsius: i16,
     pub humidity_milli_percent: u32,
+    /// Pressure in Pa, e.g. `99_693` = 996.93 hPa (not rated, used by the LED bar)
+    pub pressure_pa: u32,
     pub gas_resistance_ohm: Option<u32>,
     /// From [`crate::air_quality::AirQualityIndex`], fed with the gas values
     pub air_quality: AirQuality,
@@ -204,6 +206,7 @@ mod tests {
         let v = Values {
             temperature_centi_celsius: 2150,
             humidity_milli_percent: 20_000,
+            pressure_pa: 100_000,
             gas_resistance_ohm: Some(5_000),
             air_quality: AirQuality::Percent(60),
         };

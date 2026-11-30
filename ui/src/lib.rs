@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod air_quality;
+pub mod bar;
 pub mod buttons;
 pub mod format;
 pub mod orientation;

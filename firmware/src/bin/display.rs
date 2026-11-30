@@ -10,6 +10,9 @@
 //! - The current screen is redrawn every second, so the temperature stays fresh.
 //! - The RGB LED rates the shown value: green = good, yellow = borderline, red = bad,
 //!   blue = info, not rated (pressure, About), off = measurement error.
+//! - LED strip (10 blue LEDs): LEDs 1-3 show the screen number in binary, dimmed (1 = 001
+//!   ... 6 = 110); LED 4 is a dark gap; LEDs 5-10 show the shown value as a level bar
+//!   (more LEDs = higher value), filling from the viewer's left/bottom.
 //!
 //! This file only does the HARDWARE parts (pins, I2C, drawing, waiting).
 //! The decisions (which screen is next, what a button means, timing values, number
@@ -21,7 +24,7 @@
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_rp::gpio::{self, Input, Pull};
+use embassy_rp::gpio::{self, Input, Level, Output, Pull};
 use embassy_rp::peripherals::{I2C0, I2C1, PIN_8, PIN_9};
 use embassy_rp::pwm::{self, Pwm};
 use embassy_rp::{bind_interrupts, i2c};
@@ -51,6 +54,7 @@ use panic_probe as _;
 
 use ese_2026_firmware::bme690;
 use ese_ui::air_quality::{self, AirQualityIndex};
+use ese_ui::bar;
 use ese_ui::buttons::{
     self, Action, BOTH_WINDOW_MS, DEBOUNCE_MS, REFRESH_MS, ROTATE_HOLD_MS, repeat_delay_ms,
 };
@@ -117,6 +121,7 @@ async fn main(_spawner: Spawner) {
 
     // ---------- RGB LED (GPIO21/22/23) via PWM, so colors can be dimmed ----------
     // PWM slices: GPIO21 = slice 2 channel B, GPIO22 = slice 3 A, GPIO23 = slice 3 B.
+    // Slice 2 channel A is GPIO20 = strip LED 1, so slice 2 drives BOTH (see LED strip).
     // top = 99 -> compare 0..=100 is the brightness in percent (100 = top + 1 = always on).
     // Divider 255 -> 150 MHz / 255 / 100 ≈ 5.9 kHz, far too fast to see flicker.
     // Active LOW: invert both channels so a higher compare means brighter.
@@ -128,11 +133,31 @@ async fn main(_spawner: Spawner) {
     led_cfg.invert_b = true;
     led_cfg.compare_a = 0;
     led_cfg.compare_b = 0;
+    // `red_cfg` / `led_red`: slice 2, channel B = red, channel A = strip LED 1 (GPIO20)
     let mut red_cfg = led_cfg.clone();
     let mut green_blue_cfg = led_cfg.clone();
-    let mut led_red = Pwm::new_output_b(p.PWM_SLICE2, p.PIN_21, red_cfg.clone());
+    let mut led_red = Pwm::new_output_ab(p.PWM_SLICE2, p.PIN_20, p.PIN_21, red_cfg.clone());
     let mut led_green_blue =
         Pwm::new_output_ab(p.PWM_SLICE3, p.PIN_22, p.PIN_23, green_blue_cfg.clone());
+
+    // ---------- LED strip: 10 blue LEDs, GPIO20 (left) .. GPIO11 (right) ----------
+    // LEDs 1-3 (binary screen number) are dimmed, so they use PWM:
+    //   LED 1 = GPIO20 = slice 2 A (shared with red, see above)
+    //   LED 2 = GPIO19 = slice 1 B, LED 3 = GPIO18 = slice 1 A
+    let mut bits_cfg = led_cfg.clone();
+    let mut led_bits = Pwm::new_output_ab(p.PWM_SLICE1, p.PIN_18, p.PIN_19, bits_cfg.clone());
+    // LED 4 (gap, always off) and LEDs 5-10 (bar) are plain on/off outputs.
+    // Active LOW: Level::High = off. Index 0 here = strip LED 4 (`bar::GAP_LED`).
+    // C comparison: an array of pin handles, `gpio_t strip[7]`.
+    let mut strip = [
+        Output::new(p.PIN_17, Level::High),
+        Output::new(p.PIN_16, Level::High),
+        Output::new(p.PIN_15, Level::High),
+        Output::new(p.PIN_14, Level::High),
+        Output::new(p.PIN_13, Level::High),
+        Output::new(p.PIN_12, Level::High),
+        Output::new(p.PIN_11, Level::High),
+    ];
 
     // ---------- UI state ----------
     let mut screen = Screen::Temperature;
@@ -156,17 +181,18 @@ async fn main(_spawner: Spawner) {
 
         // Fixed-size string on the stack, no heap (C: char number[16];).
         let mut number: heapless::String<16> = heapless::String::new();
-        let rating = match &measurement {
-            Ok(m) => rating::rate(
-                screen,
-                &rating::Values {
-                    temperature_centi_celsius: m.temperature_centi_celsius,
-                    humidity_milli_percent: m.humidity_milli_percent,
-                    gas_resistance_ohm: m.gas_resistance_ohm,
-                    air_quality,
-                },
-            ),
-            Err(_) => Rating::Off,
+        // Copy the fields the UI logic needs; `None` if the measurement failed.
+        // `.as_ref().ok()` = Result -> Option, keeping only the Ok value.
+        let values = measurement.as_ref().ok().map(|m| rating::Values {
+            temperature_centi_celsius: m.temperature_centi_celsius,
+            humidity_milli_percent: m.humidity_milli_percent,
+            pressure_pa: m.pressure_pa,
+            gas_resistance_ohm: m.gas_resistance_ohm,
+            air_quality,
+        });
+        let rating = match &values {
+            Some(v) => rating::rate(screen, v),
+            None => Rating::Off,
         };
         match measurement {
             Ok(m) => {
@@ -258,6 +284,27 @@ async fn main(_spawner: Spawner) {
         green_blue_cfg.compare_a = g.into();
         green_blue_cfg.compare_b = b.into();
         led_green_blue.set_config(&green_blue_cfg);
+
+        // ===== 2c. LED strip: dimmed binary screen number, gap, level bar =====
+        // Implements: FR-12, FR-13
+        let lit = bar::level_for(screen, values.as_ref());
+        let leds = bar::pattern(screen, lit, orientation);
+
+        // LEDs 1-3 via PWM: lit = dimmed brightness, off = 0 % (compare is in percent)
+        let dim: u16 = bar::SCREEN_LED_BRIGHTNESS_PERCENT.into();
+        let duty = |on: bool| if on { dim } else { 0 };
+        red_cfg.compare_a = duty(leds[0]); // LED 1 = GPIO20 (slice 2 A; B is the red LED)
+        led_red.set_config(&red_cfg);
+        bits_cfg.compare_b = duty(leds[1]); // LED 2 = GPIO19 (slice 1 B)
+        bits_cfg.compare_a = duty(leds[2]); // LED 3 = GPIO18 (slice 1 A)
+        led_bits.set_config(&bits_cfg);
+
+        // LEDs 4-10 (gap + bar) as plain outputs. `&leds[bar::GAP_LED..]` = the last 7.
+        // `zip` walks two lists side by side (C: for (i = 0; i < 7; i++) with strip[i], on[i])
+        for (led, &on) in strip.iter_mut().zip(&leds[bar::GAP_LED..]) {
+            // Active LOW: Low = LED on
+            led.set_level(if on { Level::Low } else { Level::High });
+        }
 
         // ===== 3. Wait until a button is DOWN, or the refresh time passes =====
         // Implements: FR-8, NFR-2 (CPU sleeps until an interrupt or timer)
