@@ -80,8 +80,14 @@ async fn main(_spawner: Spawner) {
     let t = bme.read_temperature().await.unwrap();
 
     // Zentrierten Text zeichnen
-    let mut text: heapless::String<32> = heapless::String::new(); 
-    write!(&mut text, "Temperature: {}.{:02} degC", t / 100, (t % 100).abs()).unwrap();
+    let mut text: heapless::String<32> = heapless::String::new();
+    write!(
+        &mut text,
+        "Temperature: {}.{:02} degC",
+        t / 100,
+        (t % 100).abs()
+    )
+    .unwrap();
     Text::with_alignment(
         &text,
         display.bounding_box().center(),
