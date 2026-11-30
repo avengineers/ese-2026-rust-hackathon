@@ -16,6 +16,7 @@
 // Implements: NFR-1, NFR-3
 #![cfg_attr(not(test), no_std)]
 
+pub mod air_quality;
 pub mod buttons;
 pub mod format;
 pub mod orientation;

@@ -25,7 +25,7 @@ use embassy_rp::gpio::{self, Input, Pull};
 use embassy_rp::peripherals::{I2C0, I2C1, PIN_8, PIN_9};
 use embassy_rp::pwm::{self, Pwm};
 use embassy_rp::{bind_interrupts, i2c};
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use embedded_graphics::{
     Drawable as _,
     geometry::{Dimensions as _, Point},
@@ -50,6 +50,7 @@ use defmt_rtt as _;
 use panic_probe as _;
 
 use ese_2026_firmware::bme690;
+use ese_ui::air_quality::{self, AirQualityIndex};
 use ese_ui::buttons::{
     self, Action, BOTH_WINDOW_MS, DEBOUNCE_MS, REFRESH_MS, ROTATE_HOLD_MS, repeat_delay_ms,
 };
@@ -138,6 +139,8 @@ async fn main(_spawner: Spawner) {
     let mut orientation = Orientation::Deg0;
     // How many steps the currently held button has already done (0 = fresh press).
     let mut repeat_count: u32 = 0;
+    // Relative air quality from the gas values (FR-11)
+    let mut air_quality_index = AirQualityIndex::new();
 
     loop {
         // ===== 1. Get the value for the current screen =====
@@ -145,6 +148,11 @@ async fn main(_spawner: Spawner) {
         // One forced-mode measurement gives all values at once (temperature, pressure,
         // humidity, and gas because we switch the heater on). Takes ~150 ms.
         let measurement = bme.measure(Some(bme690::Heater::DEFAULT)).await;
+        // Implements: FR-11
+        let air_quality = air_quality_index.update(
+            measurement.as_ref().ok().and_then(|m| m.gas_resistance_ohm),
+            Instant::now().as_millis(),
+        );
 
         // Fixed-size string on the stack, no heap (C: char number[16];).
         let mut number: heapless::String<16> = heapless::String::new();
@@ -155,6 +163,7 @@ async fn main(_spawner: Spawner) {
                     temperature_centi_celsius: m.temperature_centi_celsius,
                     humidity_milli_percent: m.humidity_milli_percent,
                     gas_resistance_ohm: m.gas_resistance_ohm,
+                    air_quality,
                 },
             ),
             Err(_) => Rating::Off,
@@ -178,6 +187,8 @@ async fn main(_spawner: Spawner) {
                         Some(ohm) => write_fixed(&mut number, ohm.into(), 3, 0),
                         None => number.push_str("--").map_err(|_| core::fmt::Error),
                     },
+                    // Implements: FR-11
+                    Screen::AirQuality => air_quality::write_text(&mut number, air_quality),
                     Screen::About => number.push_str("Rust!").map_err(|_| core::fmt::Error),
                 }
                 .unwrap();

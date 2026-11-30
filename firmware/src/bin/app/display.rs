@@ -21,7 +21,12 @@ use embedded_graphics::{
     primitives::{Primitive as _, PrimitiveStyleBuilder, StrokeAlignment},
     text::{Alignment, Text},
 };
-use ese_ui::{format::write_fixed, orientation::Orientation, screen::Screen};
+use ese_ui::{
+    air_quality::{self, AirQuality},
+    format::write_fixed,
+    orientation::Orientation,
+    screen::Screen,
+};
 use ssd1306::{I2CDisplayInterface, Ssd1306Async, prelude::*};
 
 use ese_2026_firmware::bme690::Measurement;
@@ -33,6 +38,7 @@ pub struct View {
     pub screen: Screen,
     pub orientation: Orientation,
     pub measurement: Option<Measurement>,
+    pub air_quality: AirQuality,
 }
 
 /// Receives a `View` from the VIEWS queue and draws it.
@@ -88,6 +94,8 @@ pub async fn task(
                     Some(ohm) => write_fixed(&mut number, ohm.into(), 3, 0),
                     None => number.push_str("--").map_err(|_| core::fmt::Error),
                 },
+                // Implements: FR-11
+                Screen::AirQuality => air_quality::write_text(&mut number, view.air_quality),
                 Screen::About => number.push_str("Rust!").map_err(|_| core::fmt::Error),
             }
             .unwrap(),

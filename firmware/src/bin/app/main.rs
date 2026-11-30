@@ -37,7 +37,9 @@ use embassy_rp::{
     pwm::Pwm,
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use embassy_time::Instant;
 use ese_ui::{
+    air_quality::{AirQuality, AirQualityIndex},
     buttons::{Action, decode},
     orientation::Orientation,
     rating::{self, Rating},
@@ -143,6 +145,9 @@ async fn main(spawner: Spawner) {
     let mut screen = Screen::Temperature;
     let mut orientation = Orientation::Deg0;
     let mut measurement: Option<Measurement> = None;
+    // Relative air quality from the gas values (ese-ui, FR-11)
+    let mut air_quality_index = AirQualityIndex::new();
+    let mut air_quality = AirQuality::WarmingUp;
     loop {
         // Sleep until one of the three input queues has an entry. `select3` waits for
         // whichever comes first, like waiting on three event flags at once, and tells which
@@ -166,7 +171,14 @@ async fn main(spawner: Spawner) {
                 info!("gesture: rotation {} deg", orientation.degrees());
             }
             // New values from the sensor, once per second.
-            Either3::Third(new_measurement) => measurement = new_measurement,
+            // Implements: FR-11
+            Either3::Third(new_measurement) => {
+                measurement = new_measurement;
+                air_quality = air_quality_index.update(
+                    measurement.and_then(|m| m.gas_resistance_ohm),
+                    Instant::now().as_millis(),
+                );
+            }
         }
 
         // After every change: tell the display what to draw and the LED what to show.
@@ -176,6 +188,7 @@ async fn main(spawner: Spawner) {
                 screen,
                 orientation,
                 measurement,
+                air_quality,
             })
             .await;
         // The rating of the shown value; Off when there is no value.
@@ -186,6 +199,7 @@ async fn main(spawner: Spawner) {
                     temperature_centi_celsius: m.temperature_centi_celsius,
                     humidity_milli_percent: m.humidity_milli_percent,
                     gas_resistance_ohm: m.gas_resistance_ohm,
+                    air_quality,
                 },
             ),
             None => Rating::Off,

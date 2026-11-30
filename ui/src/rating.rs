@@ -9,7 +9,7 @@
 //!
 //! Implements: FR-10
 
-use crate::screen::Screen;
+use crate::{air_quality::AirQuality, screen::Screen};
 
 /// How good a value is, shown as a color on the RGB LED.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +91,21 @@ pub fn rate_gas(ohm: Option<u32>) -> Rating {
     }
 }
 
+/// Air quality index: good from 80 %, warning from 50 %, bad below 50 %.
+pub const AIR_GOOD_MIN_PERCENT: u8 = 80;
+pub const AIR_WARN_MIN_PERCENT: u8 = 50;
+
+/// Rate the air-quality index; warm-up and unknown are not rated.
+/// Implements: FR-10, FR-11
+pub fn rate_air_quality(quality: AirQuality) -> Rating {
+    match quality {
+        AirQuality::Percent(p) if p >= AIR_GOOD_MIN_PERCENT => Rating::Good,
+        AirQuality::Percent(p) if p >= AIR_WARN_MIN_PERCENT => Rating::Warning,
+        AirQuality::Percent(_) => Rating::Bad,
+        AirQuality::WarmingUp | AirQuality::Unknown => Rating::Neutral,
+    }
+}
+
 /// The values of one measurement, in the driver's fixed-point units.
 ///
 /// Its own struct so this crate stays free of dependencies (the firmware copies the
@@ -100,6 +115,8 @@ pub struct Values {
     pub temperature_centi_celsius: i16,
     pub humidity_milli_percent: u32,
     pub gas_resistance_ohm: Option<u32>,
+    /// From [`crate::air_quality::AirQualityIndex`], fed with the gas values
+    pub air_quality: AirQuality,
 }
 
 /// Rating for the value shown on `screen`.
@@ -110,6 +127,7 @@ pub fn rate(screen: Screen, v: &Values) -> Rating {
         Screen::Humidity => rate_humidity(v.humidity_milli_percent),
         Screen::Pressure => Rating::Neutral,
         Screen::Gas => rate_gas(v.gas_resistance_ohm),
+        Screen::AirQuality => rate_air_quality(v.air_quality),
         Screen::About => Rating::Neutral,
     }
 }
@@ -157,19 +175,54 @@ mod tests {
         assert_eq!(rate_gas(None), Rating::Neutral);
     }
 
-    /// Verifies: FR-10
+    /// Verifies: FR-10, FR-11
+    #[test]
+    fn air_quality_bands_and_limits() {
+        // Arrange
+        let cases = [
+            (AirQuality::Percent(100), Rating::Good),
+            (AirQuality::Percent(80), Rating::Good),
+            (AirQuality::Percent(79), Rating::Warning),
+            (AirQuality::Percent(50), Rating::Warning),
+            (AirQuality::Percent(49), Rating::Bad),
+            (AirQuality::Percent(0), Rating::Bad),
+            (AirQuality::WarmingUp, Rating::Neutral),
+            (AirQuality::Unknown, Rating::Neutral),
+        ];
+
+        // Act
+        let ratings = cases.map(|(quality, _)| rate_air_quality(quality));
+
+        // Assert
+        assert_eq!(ratings, cases.map(|(_, rating)| rating));
+    }
+
+    /// Verifies: FR-10, FR-11
     #[test]
     fn every_screen_has_a_rating() {
+        // Arrange
         let v = Values {
             temperature_centi_celsius: 2150,
             humidity_milli_percent: 20_000,
             gas_resistance_ohm: Some(5_000),
+            air_quality: AirQuality::Percent(60),
         };
-        assert_eq!(rate(Screen::Temperature, &v), Rating::Good);
-        assert_eq!(rate(Screen::Humidity, &v), Rating::Bad);
-        assert_eq!(rate(Screen::Pressure, &v), Rating::Neutral);
-        assert_eq!(rate(Screen::Gas, &v), Rating::Bad);
-        assert_eq!(rate(Screen::About, &v), Rating::Neutral);
+
+        // Act
+        let ratings = Screen::ALL.map(|screen| rate(screen, &v));
+
+        // Assert
+        assert_eq!(
+            ratings,
+            [
+                Rating::Good,    // Temperature
+                Rating::Bad,     // Humidity
+                Rating::Neutral, // Pressure
+                Rating::Bad,     // Gas
+                Rating::Warning, // AirQuality
+                Rating::Neutral, // About
+            ]
+        );
     }
 
     /// Verifies: FR-10

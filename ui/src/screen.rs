@@ -12,20 +12,23 @@ pub enum Screen {
     Humidity,
     Pressure,
     Gas,
+    /// Implements: FR-11
+    AirQuality,
     About,
 }
 
 impl Screen {
     /// All screens in display order. The order here defines the order on the board.
-    pub const ALL: [Screen; 5] = [
+    pub const ALL: [Screen; 6] = [
         Screen::Temperature,
         Screen::Humidity,
         Screen::Pressure,
         Screen::Gas,
+        Screen::AirQuality,
         Screen::About,
     ];
 
-    /// Number of screens (C: `#define NUM_SCREENS 5`)
+    /// Number of screens (C: `#define NUM_SCREENS 6`)
     pub const COUNT: usize = Self::ALL.len();
 
     /// Position in [`Screen::ALL`], starting at 0.
@@ -61,6 +64,7 @@ impl Screen {
             Screen::Humidity => "Humidity",
             Screen::Pressure => "Pressure",
             Screen::Gas => "Gas",
+            Screen::AirQuality => "Air quality",
             Screen::About => "ESE 2026",
         }
     }
@@ -70,6 +74,7 @@ impl Screen {
     pub fn title_short(self) -> &'static str {
         match self {
             Screen::Temperature => "Temp",
+            Screen::AirQuality => "Air",
             other => other.title_long(),
         }
     }
@@ -81,6 +86,7 @@ impl Screen {
             Screen::Humidity => "%",
             Screen::Pressure => "hPa",
             Screen::Gas => "kOhm",
+            Screen::AirQuality => "%",
             Screen::About => "",
         }
     }
@@ -92,12 +98,30 @@ impl Screen {
 mod tests {
     use super::*;
 
-    /// Verifies: FR-2
+    /// Verifies: FR-2, FR-11
     #[test]
     fn next_walks_forward_and_wraps() {
-        assert_eq!(Screen::Temperature.next(), Screen::Humidity);
-        assert_eq!(Screen::Gas.next(), Screen::About);
-        assert_eq!(Screen::About.next(), Screen::Temperature);
+        // Arrange
+        let starts = [
+            Screen::Temperature,
+            Screen::Gas,
+            Screen::AirQuality,
+            Screen::About,
+        ];
+
+        // Act
+        let nexts = starts.map(Screen::next);
+
+        // Assert
+        assert_eq!(
+            nexts,
+            [
+                Screen::Humidity,
+                Screen::AirQuality,
+                Screen::About,
+                Screen::Temperature
+            ]
+        );
     }
 
     /// Verifies: FR-3

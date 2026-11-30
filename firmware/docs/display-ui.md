@@ -16,7 +16,7 @@ used in any orientation.
 
 | ID | Requirement |
 |---|---|
-| FR-1 | Show 5 screens: Temperature, Humidity, Pressure, Gas, About |
+| FR-1 | Show 6 screens: Temperature, Humidity, Pressure, Gas, Air quality, About |
 | FR-2 | The "next" button goes to the next screen; after the last comes the first |
 | FR-3 | The "back" button goes to the previous screen; before the first comes the last |
 | FR-4 | Holding a button keeps stepping. The first step stays long enough to read, then it speeds up the longer the button is held |
@@ -25,14 +25,16 @@ used in any orientation.
 | FR-7 | In every orientation "next" is the button on the right (landscape) or at the bottom (portrait) |
 | FR-8 | The shown value refreshes every second without a button press |
 | FR-9 | Button bounce must not cause extra steps; pressing both buttons must not cause a step |
-| FR-10 | The RGB LED rates the shown value: green = good, yellow = borderline, red = bad; blue = info, not rated (pressure, gas heater not stable, About screen); off after a failed measurement |
+| FR-10 | The RGB LED rates the shown value: green = good, yellow = borderline, red = bad; blue = info, not rated (pressure, gas heater not stable, air quality warming up, About screen); off after a failed measurement |
+| FR-11 | The Air quality screen shows the gas resistance in percent of the highest one since the warm-up (100 % = cleanest air since power-on); during the first 5 minutes after power-on it shows `warm`, without a gas value `--` |
 | NFR-1 | No heap, no floating point (`no_std`, fixed-point integers) |
 | NFR-2 | The CPU sleeps while waiting (interrupt-driven, no busy polling) |
 | NFR-3 | UI logic is testable on a PC without hardware |
 
 All values come from one BME690 forced-mode measurement (`bme.measure()`, from the
 `bme690-compensation` work). Shown as: temperature 2 decimals (°C), humidity 1 decimal (%),
-pressure 1 decimal (hPa), gas whole kOhm (`--` while the heater isn't stable yet).
+pressure 1 decimal (hPa), gas whole kOhm (`--` while the heater isn't stable yet), air
+quality whole percent (`warm` in the first 5 minutes).
 
 ## 3. User guide
 
@@ -52,11 +54,18 @@ The RGB LED shows how good the value on the screen is:
 | Humidity | 40–60 % | 30–40 / 60–70 % | otherwise | — |
 | Pressure | — | — | — | blue (weather, not room air) |
 | Gas | > 50 kOhm | 10–50 kOhm | < 10 kOhm | blue while `--` |
+| Air quality | ≥ 80 % | 50–79 % | < 50 % | blue while `warm` or `--` |
 | About | — | — | — | blue (info) |
 
 The limits are rough indoor-comfort values in `ui/src/rating.rs`. The sensor reads a
 bit warm (see section 7), and gas resistance differs from sensor to sensor; a real
 air-quality index needs Bosch's BSEC library.
+
+The Air quality screen is relative, not absolute: it compares each gas reading with the
+highest resistance since the warm-up (`ui/src/air_quality.rs`). 100 % means as clean as the
+cleanest moment since power-on; breath, cooking or a felt-tip pen near the sensor push it
+down. It is no CO2 value, it starts again after every reset, and it does not correct for
+humidity, which also lowers the resistance.
 
 ## 4. Architecture
 
@@ -75,6 +84,7 @@ flowchart TB
         ORIENT["orientation.rs<br/>Orientation, rotate_cw(), button mapping"]
         FORMAT["format.rs<br/>write_hundredths()"]
         RATING["rating.rs<br/>rate(), Rating → LED color"]
+        AIR["air_quality.rs<br/>AirQualityIndex, write_text()"]
     end
 
     subgraph DRV["Drivers"]
@@ -92,7 +102,7 @@ flowchart TB
         RGB["RGB LED<br/>GPIO21/22/23"]
     end
 
-    LOOP --> SCREEN & BUTTONS & ORIENT & FORMAT & RATING
+    LOOP --> SCREEN & BUTTONS & ORIENT & FORMAT & RATING & AIR
     LOOP --> BME & SSD & HAL & TIME
     BME --> HAL
     SSD --> HAL
@@ -110,6 +120,7 @@ flowchart TB
 | `ui/src/orientation.rs` | The 4 orientations and which button is "next" in each |
 | `ui/src/format.rs` | Fixed-point number to text (`2345` → `"23.45"`) |
 | `ui/src/rating.rs` | Good / borderline / bad limits per screen and the LED color for each |
+| `ui/src/air_quality.rs` | Relative air-quality index: warm-up, highest gas resistance since then, percent, text |
 | `bme690-compensation/` | BME690 calibration + compensation math, host-tested (separate team work) |
 | `ui/rust-toolchain.toml` | Same compiler as the firmware, but no RP2354 target: `cargo test` in `ui/` builds for the PC (same setup as `bme690-compensation/`) |
 
@@ -222,15 +233,16 @@ cargo test
 
 `ui/` lives outside `firmware/`, so it isn't affected by the firmware's RP2354 target and
 builds for your PC (same convention as `bme690-compensation/`).
-33 tests in the `ese-ui` crate:
+42 tests in the `ese-ui` crate:
 
 | Module | What is tested | Requirements |
 |---|---|---|
-| `screen` | next/prev wrap around, next∘prev = identity, one full round visits all, 1-based numbers, titles fit both layouts | FR-1, FR-2, FR-3, FR-6 |
+| `screen` | next/prev wrap around, next∘prev = identity, one full round visits all, 1-based numbers, titles fit both layouts | FR-1, FR-2, FR-3, FR-6, FR-11 |
 | `buttons` | decode in normal and upside-down orientation, both/none independent of orientation, the two buttons always do opposite things, repeat delay never grows, readable first step, minimum delay, timing constants consistent, refresh interval | FR-4, FR-5, FR-7, FR-8, FR-9 |
 | `orientation` | 4 turns return to start, each turn adds 90°, portrait only at 90°/270°, opposite orientations swap the buttons | FR-5, FR-6, FR-7 |
 | `format` | positive, negative (`-0.05`), zero, extreme values (`i32::MIN/MAX`), typical temperatures fit portrait width | FR-6, NFR-1 |
-| `rating` | temperature, humidity and gas bands including the exact limits, every screen has a rating, all colors distinct and "off" is dark, yellow uses dimmed green | FR-10 |
+| `rating` | temperature, humidity, gas and air-quality bands including the exact limits, every screen has a rating, all colors distinct and "off" is dark, yellow uses dimmed green | FR-10, FR-11 |
+| `air_quality` | warm-up until 5 min, first reading after it is 100 %, percent of the highest since warm-up, a new highest is 100 %, warm-up readings don't count, missing gas is unknown, rounding at the largest resistance, short text fits portrait | FR-11 |
 
 ### 6.2 Manual tests on the board
 
@@ -251,6 +263,7 @@ and watch the RTT log in the terminal.
 | M10 | In each orientation, press the right/bottom button | Goes to the next screen | FR-7 |
 | M11 | In portrait and landscape, visit all screens | No text cut off at the border | FR-6 |
 | M12 | Visit all screens; then breathe on the sensor on the Humidity screen | LED color matches the table in section 3 for each screen; humidity LED turns yellow/red as the value rises | FR-10 |
+| M13 | Power up, go to Air quality; wait 5 minutes; then breathe on the sensor for a few seconds | `warm` with a blue LED for 5 minutes, then about 100 % (green); the breath pushes it down (yellow or red), then it recovers within a minute | FR-10, FR-11 |
 
 Inspections (checked by reading code or running a command, not by using the board):
 
@@ -281,7 +294,8 @@ Requirement → code that implements it → tests that verify it.
 | FR-7 | `orientation.rs`: `left_button_is_next`; `buttons.rs`: `decode` | `decode_normal_orientation`, `decode_upside_down_swaps_buttons`, `each_button_does_the_opposite_of_the_other`, `opposite_orientations_have_opposite_button_mapping`, `normal_orientation_has_right_button_as_next` | M10 |
 | FR-8 | `buttons.rs`: `REFRESH_MS`; `display.rs`: steps 1 and 3 | `values_refresh_at_least_every_second` | M2 |
 | FR-9 | `buttons.rs`: `DEBOUNCE_MS`, `BOTH_WINDOW_MS`, `decode`; `display.rs`: step 4, both-held branch | `both_and_none_ignore_orientation`, `timing_values_are_sane` | M6, M7 |
-| FR-10 | `rating.rs`: `rate`, `rate_temperature`, `rate_humidity`, `rate_gas`, `Rating::rgb_percent`, `YELLOW_GREEN_PERCENT`; `display.rs`: step 2b (PWM) | `temperature_bands_and_limits`, `humidity_bands_and_limits`, `gas_higher_resistance_is_better`, `every_screen_has_a_rating`, `colors_are_distinct_and_off_is_dark`, `yellow_has_dimmed_green` | M12 |
+| FR-10 | `rating.rs`: `rate`, `rate_temperature`, `rate_humidity`, `rate_gas`, `rate_air_quality`, `Rating::rgb_percent`, `YELLOW_GREEN_PERCENT`; `display.rs`: step 2b (PWM) | `temperature_bands_and_limits`, `humidity_bands_and_limits`, `gas_higher_resistance_is_better`, `air_quality_bands_and_limits`, `every_screen_has_a_rating`, `colors_are_distinct_and_off_is_dark`, `yellow_has_dimmed_green` | M12, M13 |
+| FR-11 | `air_quality.rs`: `AirQualityIndex::update`, `write_text`; `screen.rs`: `Screen::AirQuality`; `rating.rs`: `rate_air_quality`; `display.rs` and `app/main.rs`, `app/display.rs`: feed and show the index | `reports_warming_up_until_five_minutes_after_power_on`, `first_reading_after_warm_up_is_100_percent`, `shows_the_reading_relative_to_the_highest_since_warm_up`, `a_new_highest_reading_is_100_percent`, `readings_during_the_warm_up_do_not_set_the_baseline`, `a_missing_gas_value_after_warm_up_is_unknown`, `rounds_down_and_handles_the_largest_resistance`, `writes_percent_warm_up_and_unknown_as_short_text`, `air_quality_bands_and_limits`, `next_walks_forward_and_wraps` | M13 |
 | NFR-1 | `lib.rs`: `no_std`; `format.rs`: `write_hundredths` | `positive_values`, `negative_values_keep_their_sign`, `extreme_values_do_not_panic` | I2 |
 | NFR-2 | `display.rs`: step 3 | — | I1 |
 | NFR-3 | `lib.rs` (crate without hardware dependencies) | the whole `ese-ui` test suite | I2 |
@@ -317,4 +331,7 @@ it in Git Bash).
 - Orientation is not saved; after a reset it starts at 0°
 - The LED limits are rough comfort values, not a calibrated air-quality index (that
   needs Bosch's BSEC library); the red LED glows faintly even when "off"
+- The air-quality index is relative to the best air since power-on: in a room that was
+  already stuffy at power-on, that stuffy air counts as 100 %. It does not correct for
+  humidity, and it forgets its baseline at every reset
 - The blue LED strip is not used yet (e.g. a bar showing where the value sits in its range)
