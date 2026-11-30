@@ -1,12 +1,12 @@
 //! Air quality app: shows the sensor values on 6 screens, steps through them with the
-//! buttons, rates the shown value on the RGB LED, and turns the screen by 180 degrees when
-//! both buttons are held for 1 s. Spec: docs/app.md. Run with `cargo run --release --bin app`.
+//! buttons, rates the shown value on the RGB LED, shows the screen number and a level bar on
+//! the LED strip, and turns the screen by 180 degrees when both buttons are held for 1 s. Spec: docs/app.md. Run with `cargo run --release --bin app`.
 //!
 //! Data flow, each arrow is a queue (diagram in docs/app.md):
 //!   sensor task  --MEASUREMENTS--> main logic
 //!   buttons task --PRESSES-->      main logic
 //!   main logic   --VIEWS-->        display task
-//!   main logic   --RATINGS-->      led task
+//!   main logic   --LEDS-->         led task (RGB LED + LED strip)
 //!
 //! In C terms this file is `main.c`: it sets up the hardware, creates the queues, starts the
 //! tasks and then runs the main logic in its own loop.
@@ -29,7 +29,7 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_rp::{
     bind_interrupts,
-    gpio::{self, Input, Pull},
+    gpio::{self, Input, Level, Output, Pull},
     i2c,
     peripherals::{I2C0, I2C1, PIN_8, PIN_9},
     pwm::Pwm,
@@ -38,6 +38,7 @@ use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channe
 use embassy_time::Instant;
 use ese_ui::{
     air_quality::{AirQuality, AirQualityIndex},
+    bar,
     buttons::{Action, decode},
     orientation::Orientation,
     rating::{self, Rating},
@@ -53,6 +54,7 @@ use panic_probe as _;
 
 use buttons::Press;
 use display::View;
+use led::Leds;
 
 // The queues between the tasks, like FreeRTOS queues, 4 entries each. Each queue has exactly
 // one task that sends and one that receives. They are statics (global variables) because
@@ -61,7 +63,7 @@ use display::View;
 static MEASUREMENTS: Channel<CriticalSectionRawMutex, Option<Measurement>, 4> = Channel::new();
 static PRESSES: Channel<CriticalSectionRawMutex, Press, 4> = Channel::new();
 static VIEWS: Channel<CriticalSectionRawMutex, View, 4> = Channel::new();
-static RATINGS: Channel<CriticalSectionRawMutex, Rating, 4> = Channel::new();
+static LEDS: Channel<CriticalSectionRawMutex, Leds, 4> = Channel::new();
 
 // Fills the vector table: the I2C interrupts go to the Embassy I2C driver, the GPIO
 // interrupt to the GPIO driver. Each driver then wakes up the task that waits for it.
@@ -105,14 +107,38 @@ async fn main(spawner: Spawner) {
     // a task through its interrupt instead of being polled.
     let left = Input::new_async(peripherals.PIN_8, Irqs, Pull::Up);
     let right = Input::new_async(peripherals.PIN_9, Irqs, Pull::Up);
-    // RGB LED: red on PWM slice 2, green and blue on slice 3, all off at start.
-    let led_red = Pwm::new_output_b(peripherals.PWM_SLICE2, peripherals.PIN_21, led::config());
+    // RGB LED + LED strip, all off at start. PWM where LEDs are dimmed or mixed:
+    //   slice 1: GPIO 18 / 19 = strip LEDs 3 / 2 (binary screen number)
+    //   slice 2: GPIO 20 = strip LED 1 (binary), GPIO 21 = red (one slice, both channels)
+    //   slice 3: GPIO 22 / 23 = green / blue
+    let strip_bits = Pwm::new_output_ab(
+        peripherals.PWM_SLICE1,
+        peripherals.PIN_18,
+        peripherals.PIN_19,
+        led::config(),
+    );
+    let led_red_and_strip_1 = Pwm::new_output_ab(
+        peripherals.PWM_SLICE2,
+        peripherals.PIN_20,
+        peripherals.PIN_21,
+        led::config(),
+    );
     let led_green_blue = Pwm::new_output_ab(
         peripherals.PWM_SLICE3,
         peripherals.PIN_22,
         peripherals.PIN_23,
         led::config(),
     );
+    // Strip LEDs 4-10 (GPIO 17 .. 11): gap + level bar. Active low: High = off.
+    let strip_rest = [
+        Output::new(peripherals.PIN_17, Level::High),
+        Output::new(peripherals.PIN_16, Level::High),
+        Output::new(peripherals.PIN_15, Level::High),
+        Output::new(peripherals.PIN_14, Level::High),
+        Output::new(peripherals.PIN_13, Level::High),
+        Output::new(peripherals.PIN_12, Level::High),
+        Output::new(peripherals.PIN_11, Level::High),
+    ];
 
     // ---------- Start the tasks ----------
     // spawn() only creates the task and marks it ready, like xTaskCreate before the
@@ -124,7 +150,16 @@ async fn main(spawner: Spawner) {
     spawner.spawn(buttons::task(left, right, PRESSES.sender()).unwrap());
     // Output processing
     spawner.spawn(display::task(i2c_display, VIEWS.receiver()).unwrap());
-    spawner.spawn(led::task(led_red, led_green_blue, RATINGS.receiver()).unwrap());
+    spawner.spawn(
+        led::task(
+            strip_bits,
+            led_red_and_strip_1,
+            led_green_blue,
+            strip_rest,
+            LEDS.receiver(),
+        )
+        .unwrap(),
+    );
 
     // ---------- Main logic ----------
     // The state of the app. Only main changes it; the other tasks only get copies.
@@ -177,20 +212,23 @@ async fn main(spawner: Spawner) {
                 air_quality,
             })
             .await;
-        // The rating of the shown value; Off when there is no value.
-        let led_rating = match measurement {
-            Some(m) => rating::rate(
-                screen,
-                &rating::Values {
-                    temperature_centi_celsius: m.temperature_centi_celsius,
-                    humidity_milli_percent: m.humidity_milli_percent,
-                    pressure_pa: m.pressure_pa,
-                    gas_resistance_ohm: m.gas_resistance_ohm,
-                    air_quality,
-                },
-            ),
+        // The values the UI logic needs; `None` when there is no measurement.
+        let values = measurement.map(|m| rating::Values {
+            temperature_centi_celsius: m.temperature_centi_celsius,
+            humidity_milli_percent: m.humidity_milli_percent,
+            pressure_pa: m.pressure_pa,
+            gas_resistance_ohm: m.gas_resistance_ohm,
+            air_quality,
+        });
+        // RGB LED: rating of the shown value; Off when there is no value (FR-10).
+        let rating = match &values {
+            Some(v) => rating::rate(screen, v),
             None => Rating::Off,
         };
-        RATINGS.send(led_rating).await;
+        // LED strip: binary screen number + level bar (FR-12, FR-13).
+        // Implements: FR-12, FR-13
+        let lit = bar::level_for(screen, values.as_ref());
+        let strip = bar::pattern(screen, lit, orientation);
+        LEDS.send(Leds { rating, strip }).await;
     }
 }

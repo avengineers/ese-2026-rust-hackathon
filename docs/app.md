@@ -3,6 +3,7 @@
 ## Current state (version 3)
 
 - 6 screens (temperature, humidity, pressure, gas, air quality, about), stepped with the two buttons; the RGB LED rates the shown value. All values, gas included, are measured once per second.
+- LED strip: LEDs 1-3 show the screen number in binary (dimmed, 1 = 001 ... 6 = 110), LED 4 stays dark as a gap, LEDs 5-10 are a level bar of the shown value (FR-12, FR-13 in `firmware/docs/display-ui.md`).
 - Holding both buttons for 1 s turns the screen by 180 degrees. Holding longer does nothing more: release both buttons, then hold again for the next turn. After a turn, "next" is again the right button.
 - The up-and-down gesture is switched off, because it was not reliable on the board: it missed real moves and reacted to small ones. Its code (`pressure.rs`, `orientation.rs`) is in git history at commit 0a20094. The sections below describe how it worked (versions 1 and 2).
 - Modules in `firmware/src/bin/app/`: `main.rs` (main logic), `sensor.rs`, `buttons.rs`, `display.rs`, `led.rs`.
@@ -202,7 +203,7 @@ flowchart LR
         L[led task]
     end
     M -- "VIEWS: View" --> D
-    M -- "RATINGS: Rating" --> L
+    M -- "LEDS: Leds (rating + strip)" --> L
 ```
 
 - `app/pressure.rs` (sensor task): owns the BME690. Every 50 ms a fast measurement without the gas heater (`measure(None)`) feeds the move detection as today. Every 1 s one measurement with the heater (`measure(Some(Heater::DEFAULT))`, about 150 ms) goes to main for the screens. During those 150 ms the pressure chain misses about 3 readings; the averaging hides that.
@@ -210,7 +211,7 @@ flowchart LR
 - `app/buttons.rs` (new): owns the two buttons. Takes over the button part of their loop (debounce, 100 ms window for "both", hold to repeat) and sends what the fingers did: `Press::Left` or `Press::Right`. Both buttons together do nothing. It does not know the orientation.
 - `app/main.rs` (main logic): owns the state: current screen, orientation, last measurement. `Press::Left` / `Press::Right` go through `decode()` with the current orientation, which gives "next" or "back". `Flip` turns by 180 degrees. After each change it sends a `View` (screen, orientation, measurement) to the display.
 - `app/display.rs`: owns the display. Takes over the drawing part of their loop (portrait and landscape layout) and draws each `View`.
-- `app/led.rs` (new): owns the RGB LED (PWM on GPIO 21, 22, 23). Takes over the LED part of their loop and sets the color for each `Rating`. Main computes the rating with their `ese_ui::rating::rate()`, because it has the screen and the measurement.
+- `app/led.rs` (new): owns the RGB LED (PWM on GPIO 21, 22, 23) and the LED strip (GPIO 20 .. 11). Takes over the LED part of their loop. For each `Leds` message it sets the RGB color from the `Rating` and the 10 strip LEDs from the pattern. Main computes both with `ese_ui::rating::rate()` and `ese_ui::bar::pattern()`, because it has the screen, the orientation and the measurement. The RGB LED and the strip are in one task because strip LED 1 (GPIO 20) and red (GPIO 21) share PWM slice 2.
 
 Their `ui/` crate (`Screen`, `Orientation`, `decode()`, `repeat_delay_ms()`, `write_fixed()`, `rate()`) and its tests are used as they are. Their `display.rs` program stays as it is, so they can still run it.
 
