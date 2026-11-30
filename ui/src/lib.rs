@@ -19,4 +19,5 @@
 pub mod buttons;
 pub mod format;
 pub mod orientation;
+pub mod rating;
 pub mod screen;

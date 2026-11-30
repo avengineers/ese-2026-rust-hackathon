@@ -8,6 +8,8 @@
 //!   further (0° -> 90° -> 180° -> 270° -> 0°). The layout switches between landscape
 //!   and portrait, and the buttons are re-mapped so "next" stays right / bottom.
 //! - The current screen is redrawn every second, so the temperature stays fresh.
+//! - The RGB LED rates the shown value: green = good, yellow = borderline, red = bad,
+//!   blue = not rated (pressure), off = About screen or measurement error.
 //!
 //! This file only does the HARDWARE parts (pins, I2C, drawing, waiting).
 //! The decisions (which screen is next, what a button means, timing values, number
@@ -19,7 +21,7 @@
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_rp::gpio::{self, Input, Pull};
+use embassy_rp::gpio::{self, Input, Level, Output, Pull};
 use embassy_rp::peripherals::{I2C0, I2C1, PIN_8, PIN_9};
 use embassy_rp::{bind_interrupts, i2c};
 use embassy_time::Timer;
@@ -52,6 +54,7 @@ use ese_ui::buttons::{
 };
 use ese_ui::format::write_fixed;
 use ese_ui::orientation::Orientation;
+use ese_ui::rating::{self, Rating};
 use ese_ui::screen::Screen;
 
 // Connect hardware interrupts to Embassy's drivers (C: the IRQHandler functions).
@@ -110,6 +113,16 @@ async fn main(_spawner: Spawner) {
     let mut btn_left = Input::new_async(p.PIN_8, Irqs, Pull::Up);
     let mut btn_right = Input::new_async(p.PIN_9, Irqs, Pull::Up);
 
+    // ---------- RGB LED (GPIO21/22/23) ----------
+    // Active LOW: start with High = off, then invert so set_high() means "on".
+    // Note: the red LED never turns off entirely (series resistor a bit too small).
+    let mut led_red = Output::new(p.PIN_21, Level::High);
+    let mut led_green = Output::new(p.PIN_22, Level::High);
+    let mut led_blue = Output::new(p.PIN_23, Level::High);
+    led_red.set_inversion(true);
+    led_green.set_inversion(true);
+    led_blue.set_inversion(true);
+
     // ---------- UI state ----------
     let mut screen = Screen::Temperature;
     let mut orientation = Orientation::Deg0;
@@ -125,6 +138,17 @@ async fn main(_spawner: Spawner) {
 
         // Fixed-size string on the stack, no heap (C: char number[16];).
         let mut number: heapless::String<16> = heapless::String::new();
+        let rating = match &measurement {
+            Ok(m) => rating::rate(
+                screen,
+                &rating::Values {
+                    temperature_centi_celsius: m.temperature_centi_celsius,
+                    humidity_milli_percent: m.humidity_milli_percent,
+                    gas_resistance_ohm: m.gas_resistance_ohm,
+                },
+            ),
+            Err(_) => Rating::Off,
+        };
         match measurement {
             Ok(m) => {
                 // write_fixed(out, value, digits hidden in value, digits to show)
@@ -203,6 +227,13 @@ async fn main(_spawner: Spawner) {
 
         // Send the framebuffer to the screen.
         display.flush().unwrap();
+
+        // ===== 2b. RGB LED shows how good the shown value is =====
+        // Implements: FR-10
+        let (r, g, b) = rating.rgb();
+        led_red.set_level(Level::from(r));
+        led_green.set_level(Level::from(g));
+        led_blue.set_level(Level::from(b));
 
         // ===== 3. Wait until a button is DOWN, or the refresh time passes =====
         // Implements: FR-8, NFR-2 (CPU sleeps until an interrupt or timer)

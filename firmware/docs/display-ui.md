@@ -25,6 +25,7 @@ used in any orientation.
 | FR-7 | In every orientation "next" is the button on the right (landscape) or at the bottom (portrait) |
 | FR-8 | The shown value refreshes every second without a button press |
 | FR-9 | Button bounce must not cause extra steps; pressing both buttons must not cause a step |
+| FR-10 | The RGB LED rates the shown value: green = good, yellow = borderline, red = bad; blue = not rated (pressure, gas heater not stable); off on the About screen or after a failed measurement |
 | NFR-1 | No heap, no floating point (`no_std`, fixed-point integers) |
 | NFR-2 | The CPU sleeps while waiting (interrupt-driven, no busy polling) |
 | NFR-3 | UI logic is testable on a PC without hardware |
@@ -43,6 +44,20 @@ pressure 1 decimal (hPa), gas whole kOhm (`--` while the heater isn't stable yet
 | Hold both buttons 1 s | screen turns 90° clockwise |
 | Keep holding both | turns again every second; release when upright |
 
+The RGB LED shows how good the value on the screen is:
+
+| Screen | Green | Yellow | Red | Blue / off |
+|---|---|---|---|---|
+| Temperature | 19–24 °C | 17–19 / 24–26 °C | otherwise | — |
+| Humidity | 40–60 % | 30–40 / 60–70 % | otherwise | — |
+| Pressure | — | — | — | blue (weather, not room air) |
+| Gas | > 50 kOhm | 10–50 kOhm | < 10 kOhm | blue while `--` |
+| About | — | — | — | off |
+
+The limits are rough indoor-comfort values in `ui/src/rating.rs`. The sensor reads a
+bit warm (see section 7), and gas resistance differs from sensor to sensor; a real
+air-quality index needs Bosch's BSEC library.
+
 ## 4. Architecture
 
 The code is split into layers. Only the top layer knows about hardware timing and
@@ -59,6 +74,7 @@ flowchart TB
         BUTTONS["buttons.rs<br/>decode(), repeat_delay_ms(), timing constants"]
         ORIENT["orientation.rs<br/>Orientation, rotate_cw(), button mapping"]
         FORMAT["format.rs<br/>write_hundredths()"]
+        RATING["rating.rs<br/>rate(), Rating → LED color"]
     end
 
     subgraph DRV["Drivers"]
@@ -73,13 +89,14 @@ flowchart TB
         B2["USER2 / GPIO9"]
         SENS["BME690<br/>I2C0: GPIO4/5"]
         OLED["SSD1306 OLED<br/>I2C1: GPIO26/27"]
+        RGB["RGB LED<br/>GPIO21/22/23"]
     end
 
-    LOOP --> SCREEN & BUTTONS & ORIENT & FORMAT
+    LOOP --> SCREEN & BUTTONS & ORIENT & FORMAT & RATING
     LOOP --> BME & SSD & HAL & TIME
     BME --> HAL
     SSD --> HAL
-    HAL --> B1 & B2 & SENS & OLED
+    HAL --> B1 & B2 & SENS & OLED & RGB
 ```
 
 ### File map
@@ -92,6 +109,7 @@ flowchart TB
 | `ui/src/buttons.rs` | What a button combination means; all timing values |
 | `ui/src/orientation.rs` | The 4 orientations and which button is "next" in each |
 | `ui/src/format.rs` | Fixed-point number to text (`2345` → `"23.45"`) |
+| `ui/src/rating.rs` | Good / borderline / bad limits per screen and the LED color for each |
 | `bme690-compensation/` | BME690 calibration + compensation math, host-tested (separate team work) |
 | `ui/rust-toolchain.toml` | Same compiler as the firmware, but no RP2354 target: `cargo test` in `ui/` builds for the PC (same setup as `bme690-compensation/`) |
 
@@ -105,7 +123,7 @@ interrupt or a timer wakes it.
 ```mermaid
 flowchart TD
     A["Measure all values<br/>(BME690 forced mode, ~150 ms)"] --> B["Draw: clear buffer, border,<br/>title, value, page '1/5'"]
-    B --> C["flush() → display"]
+    B --> C["flush() → display<br/>RGB LED = rate(screen, values)"]
     C --> D{"select3:<br/>left low / right low / 1 s"}
     D -- "1 s timeout" --> A
     D -- "button down" --> E["Wait 100 ms (fresh press)<br/>or 30 ms (repeating)"]
@@ -204,7 +222,7 @@ cargo test
 
 `ui/` lives outside `firmware/`, so it isn't affected by the firmware's RP2354 target and
 builds for your PC (same convention as `bme690-compensation/`).
-27 tests in the `ese-ui` crate:
+32 tests in the `ese-ui` crate:
 
 | Module | What is tested | Requirements |
 |---|---|---|
@@ -212,6 +230,7 @@ builds for your PC (same convention as `bme690-compensation/`).
 | `buttons` | decode in normal and upside-down orientation, both/none independent of orientation, the two buttons always do opposite things, repeat delay never grows, readable first step, minimum delay, timing constants consistent, refresh interval | FR-4, FR-5, FR-7, FR-8, FR-9 |
 | `orientation` | 4 turns return to start, each turn adds 90°, portrait only at 90°/270°, opposite orientations swap the buttons | FR-5, FR-6, FR-7 |
 | `format` | positive, negative (`-0.05`), zero, extreme values (`i32::MIN/MAX`), typical temperatures fit portrait width | FR-6, NFR-1 |
+| `rating` | temperature, humidity and gas bands including the exact limits, every screen has a rating, all colors distinct and "off" is dark | FR-10 |
 
 ### 6.2 Manual tests on the board
 
@@ -231,6 +250,7 @@ and watch the RTT log in the terminal.
 | M9 | Keep holding both | 180°, 270°, 0° every second | FR-5 |
 | M10 | In each orientation, press the right/bottom button | Goes to the next screen | FR-7 |
 | M11 | In portrait and landscape, visit all screens | No text cut off at the border | FR-6 |
+| M12 | Visit all screens; then breathe on the sensor on the Humidity screen | LED color matches the table in section 3 for each screen; humidity LED turns yellow/red as the value rises | FR-10 |
 
 Inspections (checked by reading code or running a command, not by using the board):
 
@@ -261,6 +281,7 @@ Requirement → code that implements it → tests that verify it.
 | FR-7 | `orientation.rs`: `left_button_is_next`; `buttons.rs`: `decode` | `decode_normal_orientation`, `decode_upside_down_swaps_buttons`, `each_button_does_the_opposite_of_the_other`, `opposite_orientations_have_opposite_button_mapping`, `normal_orientation_has_right_button_as_next` | M10 |
 | FR-8 | `buttons.rs`: `REFRESH_MS`; `display.rs`: steps 1 and 3 | `values_refresh_at_least_every_second` | M2 |
 | FR-9 | `buttons.rs`: `DEBOUNCE_MS`, `BOTH_WINDOW_MS`, `decode`; `display.rs`: step 4, both-held branch | `both_and_none_ignore_orientation`, `timing_values_are_sane` | M6, M7 |
+| FR-10 | `rating.rs`: `rate`, `rate_temperature`, `rate_humidity`, `rate_gas`, `Rating::rgb`; `display.rs`: step 2b | `temperature_bands_and_limits`, `humidity_bands_and_limits`, `gas_higher_resistance_is_better`, `every_screen_has_a_rating`, `colors_are_distinct_and_off_is_dark` | M12 |
 | NFR-1 | `lib.rs`: `no_std`; `format.rs`: `write_hundredths` | `positive_values`, `negative_values_keep_their_sign`, `extreme_values_do_not_panic` | I2 |
 | NFR-2 | `display.rs`: step 3 | — | I1 |
 | NFR-3 | `lib.rs` (crate without hardware dependencies) | the whole `ese-ui` test suite | I2 |
@@ -294,4 +315,6 @@ it in Git Bash).
   `set_rotation` automatically
 - The portrait button mapping assumes the driver rotates clockwise; verify with M10
 - Orientation is not saved; after a reset it starts at 0°
-- LED strip / RGB LED air-quality indication is not part of this program yet
+- The LED limits are rough comfort values, not a calibrated air-quality index (that
+  needs Bosch's BSEC library); the red LED glows faintly even when "off"
+- The blue LED strip is not used yet (e.g. a bar showing where the value sits in its range)
