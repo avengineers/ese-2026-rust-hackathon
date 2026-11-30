@@ -35,6 +35,17 @@ embedded-graphics = { version = "0.8.2", features = ["defmt"] }
 # Fixed-capacity String/Vec without heap allocation (for formatting text in no_std)
 heapless = "0.9"
 
+# BME690 calibration parsing and compensation. It lives outside the firmware so its tests
+# build for the host: run `cargo test` in ../bme690-compensation
+bme690-compensation = { path = "../bme690-compensation", features = ["defmt"] }
+
+# Helpers for async code, e.g. `select` = wait for whichever of several events happens first
+embassy-futures = "0.1.2"
+
+# Hardware-independent UI logic (screens, buttons, orientation). It lives outside the firmware
+# so its tests build for the host: run `cargo test` in ../ui (see docs/display-ui.md)
+ese-ui = { path = "../ui" }
+
 # Overwriting the published crate versions from crates.io with a specific commit from the git repo
 # Background: embassy has some huge crates because it builds hardware abstraction layers (HALs) for
 # hundreds of different microcontrollers. Generating the documentation alone generates big load on
@@ -46,3 +57,4 @@ embassy-rp = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd0
 embassy-executor = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}
 embassy-time = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}
 embassy-sync = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}
+embassy-futures = { git = "https://github.com/embassy-rs/embassy.git", rev = "2b69fd062148e2b1ec678b04b01499c1af5fd39e"}

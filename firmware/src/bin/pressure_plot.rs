@@ -31,12 +31,12 @@ async fn main(_spawner: Spawner) {
     let i2c = i2c::I2c::new(p.I2C0, p.PIN_5, p.PIN_4, Irqs, i2c::Config::default());
 
     let mut bme = bme690::BME690::new(i2c);
-    bme.init().await;
+    bme.init().await.unwrap();
 
     // No delay: each read_pressure() waits for the sensor to finish one measurement, so the
     // loop runs as fast as the sensor measures.
     loop {
-        let pressure = bme.read_pressure().await.unwrap();
-        info!("P {=f64}", pressure);
+        let pressure = bme.measure(None).await.unwrap().pressure_pa;
+        info!("P {}", pressure);
     }
 }

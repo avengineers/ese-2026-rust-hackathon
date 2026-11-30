@@ -1,4 +1,4 @@
-//! A minimal driver skeleton for the Bosch BME690 gas sensor.
+//! A minimal driver for the Bosch BME690 gas sensor.
 //!
 //! Refer to the datasheet for more info
 //! <https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bme690-ds001.pdf>
@@ -6,9 +6,15 @@
 //! There are also drivers around for the BME680, which is quite similar.
 //! You might get some inspiration from there
 //! e.g. <https://github.com/embedded-drivers/embedded-drivers/blob/main/bme680/src/lib.rs>
+//!
+//! The register I/O lives here. Calibration parsing, the compensation formulas and the
+//! register sequence of a measurement live in the crate `bme690-compensation`, whose tests
+//! run on the host (see its entry in this crate's `Cargo.toml`).
 
+use bme690_compensation::{COEFF1_ADDR, COEFF2_ADDR, COEFF3_ADDR, FIELD_LEN, RawData};
+pub use bme690_compensation::{Calibration, Heater, Measurement, Oversampling, Settings};
 use defmt::info;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 
 /// 7-bit I2C address, SDO is HIGH
 pub const ADDRESS: u8 = 0x77;
@@ -20,6 +26,8 @@ pub const CHIP_ID: u8 = 0x61;
 pub const VARIANT_ID: u8 = 0x02;
 
 pub mod regs {
+    pub use bme690_compensation::regs::*;
+
     /// `Chip_Id`
     pub const CHIP_ID: u8 = 0xD0;
 
@@ -29,312 +37,159 @@ pub mod regs {
     /// `Reset` - write [`super::SOFT_RESET_CMD`] to trigger a soft reset (datasheet 5.3.1.5)
     pub const RESET: u8 = 0xE0;
 
-    /// `Ctrl_hum` - `osrs_h<2:0>` (datasheet 5.3.3.1)
-    pub const CTRL_HUM: u8 = 0x72;
-
-    /// `Ctrl_meas` - `osrs_t<7:5>`, `osrs_p<4:2>`, `mode<1:0>` (datasheet 5.3.3.2, 5.3.1.3)
-    pub const CTRL_MEAS: u8 = 0x74;
-
-    /// `meas_status [0]` - `new_data<7>`, `gas_measuring<6>`, `measuring<5>` (datasheet 5.3.6)
+    /// `meas_status [0]` - `new_data<7>`, `gas_measuring<6>`, `measuring<5>` (datasheet 5.3.6).
+    /// Field 0 runs from here to `gas_r_lsb [0]` (0x2D); forced mode only uses field 0.
     pub const MEAS_STATUS_0: u8 = 0x1D;
-
-    /// `temp_msb [0]`, followed by `temp_lsb [0]` (0x23) and `temp_xlsb [0]` (0x24)
-    pub const TEMP_MSB_0: u8 = 0x22;
-
-    /// Calibration parameter `par_t1` (LSB at 0xE9, MSB at 0xEA), datasheet Table 13
-    pub const PAR_T1_LSB: u8 = 0xE9;
-
-    /// Calibration parameter `par_t2` (LSB at 0x8A, MSB at 0x8B), datasheet Table 13
-    pub const PAR_T2_LSB: u8 = 0x8A;
-
-    /// Calibration parameter `par_t3` (0x8C), datasheet Table 13
-    pub const PAR_T3: u8 = 0x8C;
-
-    /// `press_msb [0]`, followed by `press_lsb [0]` (0x20), `press_xlsb [0]` (0x21) and then
-    /// the temperature registers from 0x22, so one 6-byte read gets both (datasheet 5.3.5.1)
-    pub const PRESS_MSB_0: u8 = 0x1F;
-
-    /// First pressure calibration register: `par_p5` LSB. All of `par_p1`..`par_p11` sit in
-    /// 0x8E..=0x9F (18 bytes), datasheet Table 14
-    pub const PAR_P_START: u8 = 0x8E;
 }
 
 /// Value to write to [`regs::RESET`] to trigger a soft reset
 pub const SOFT_RESET_CMD: u8 = 0xB6;
 
-/// `new_data` bit in `meas_status`
-const NEW_DATA: u8 = 1 << 7;
+/// How long to keep polling once the expected measurement time has passed
+const MEASUREMENT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Oversampling setting for temperature / pressure / humidity (`osrs_x<2:0>`)
-#[derive(Clone, Copy, Debug, defmt::Format)]
-#[repr(u8)]
-pub enum Oversampling {
-    Skipped = 0b000,
-    X1 = 0b001,
-    X2 = 0b010,
-    X4 = 0b011,
-    X8 = 0b100,
-    X16 = 0b101,
+/// Poll interval once the expected measurement time has passed
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// What can go wrong talking to the sensor
+#[derive(Debug, defmt::Format)]
+pub enum Error<E> {
+    /// The I2C bus reported an error
+    I2c(E),
+    /// The sensor did not finish a measurement in time
+    Timeout,
 }
 
-/// Power mode (`mode<1:0>` in `ctrl_meas`)
-#[derive(Clone, Copy, Debug, defmt::Format)]
-#[repr(u8)]
-pub enum Mode {
-    Sleep = 0b00,
-    Forced = 0b01,
-    Parallel = 0b10,
-}
-
-/// Temperature calibration parameters read from the sensor's NVM
-#[derive(Clone, Copy, Debug, Default, defmt::Format)]
-pub struct TempCalibration {
-    pub par_t1: u16,
-    pub par_t2: i16,
-    pub par_t3: i8,
-}
-
-impl TempCalibration {
-    /// Compensate a raw 20 bit temperature ADC value.
-    ///
-    /// Returns the temperature in 1/100 °C, e.g. `2345` = 23.45 °C.
-    /// Integer formula from the datasheet, section "Temperature measurement".
-    pub fn compensate(&self, temp_adc: u32) -> i32 {
-        let temp_adc = (temp_adc as i64) << 4;
-        let partial_data1 = temp_adc - 256 * self.par_t1 as i64;
-        let partial_data2 = partial_data1 * self.par_t2 as i64;
-        let partial_data3 = partial_data1 * partial_data1;
-        let partial_data4 = partial_data3 * self.par_t3 as i64;
-        let partial_data5 = partial_data2 * 262_144 + partial_data4;
-        let partial_data6 = partial_data5 / 4_294_967_296;
-        ((partial_data6 * 25) / 16_384) as i32
-    }
-
-    /// Floating point formula from the datasheet, section "Temperature measurement".
-    ///
-    /// Returns the temperature in °C. The pressure formula needs it as `t_lin`.
-    pub fn t_lin(&self, temp_adc: u32) -> f64 {
-        let temp_adc = temp_adc as f64 * 16.0;
-        let partial_data1 = temp_adc - self.par_t1 as f64 * 256.0;
-        let partial_data2 = partial_data1 * self.par_t2 as f64 / 1_073_741_824.0; // 2^30
-        partial_data2 + partial_data1 * partial_data1 * (self.par_t3 as f64 / 281_474_976_710_656.0) // 2^48
-    }
-}
-
-/// Pressure calibration parameters read from the sensor's NVM.
-///
-/// Types as in Bosch's BME690 sensor API (`struct bme69x_calib_data`); the datasheet does not
-/// say which ones are signed.
-#[derive(Clone, Copy, Debug, Default, defmt::Format)]
-pub struct PressCalibration {
-    pub par_p1: u16,
-    pub par_p2: u16,
-    pub par_p3: i8,
-    pub par_p4: i8,
-    pub par_p5: i16,
-    pub par_p6: i16,
-    pub par_p7: i8,
-    pub par_p8: i8,
-    pub par_p9: i16,
-    pub par_p10: i8,
-    pub par_p11: i8,
-}
-
-impl PressCalibration {
-    /// Compensate a raw 20 bit pressure ADC value, using the temperature `t_lin` in °C.
-    ///
-    /// Returns the pressure in Pa. Floating point formula from the datasheet, section
-    /// "Pressure measurement". The datasheet's integer version has unclear operator
-    /// precedence in two lines, so this one uses `f64`.
-    pub fn compensate(&self, press_adc: u32, t_lin: f64) -> f64 {
-        let press_adc = press_adc as f64 * 16.0;
-        let t2 = t_lin * t_lin;
-        let t3 = t2 * t_lin;
-
-        let partial_out1 = self.par_p1 as f64 * 8.0
-            + self.par_p2 as f64 / 64.0 * t_lin
-            + self.par_p3 as f64 / 256.0 * t2
-            + self.par_p4 as f64 / 32_768.0 * t3;
-
-        let partial_out2 = press_adc
-            * ((self.par_p5 as f64 - 16_384.0) / 1_048_576.0 // 2^14, 2^20
-                + (self.par_p6 as f64 - 16_384.0) / 536_870_912.0 * t_lin // 2^29
-                + self.par_p7 as f64 / 4_294_967_296.0 * t2 // 2^32
-                + self.par_p8 as f64 / 137_438_953_472.0 * t3); // 2^37
-
-        let press_adc2 = press_adc * press_adc;
-        let partial_data2 = self.par_p9 as f64 / 281_474_976_710_656.0 // 2^48
-            + self.par_p10 as f64 / 281_474_976_710_656.0 * t_lin;
-        let partial_data4 = press_adc2 * partial_data2
-            + press_adc2 * press_adc * self.par_p11 as f64 / 36_893_488_147_419_103_232.0; // 2^65
-
-        partial_out1 + partial_out2 + partial_data4
+impl<E> From<E> for Error<E> {
+    fn from(e: E) -> Self {
+        Error::I2c(e)
     }
 }
 
 /// BME690 driver
 pub struct BME690<I2C: embedded_hal_async::i2c::I2c> {
     i2c: I2C,
-    temp_calib: TempCalibration,
-    press_calib: PressCalibration,
+    calibration: Calibration,
+    settings: Settings,
+    /// Ambient temperature for the heater calculation: the last measured one, 25 °C before
+    ambient_celsius: i8,
 }
 
 impl<I2C: embedded_hal_async::i2c::I2c> BME690<I2C> {
-    /// Create a driver for the BME690 sensor
+    /// Create a driver for the BME690 sensor, with the oversampling of
+    /// [`Settings::DEFAULT`]
     ///
     /// This does not configure anything on the sensor. Call [`Self::init`] before measuring.
     pub fn new(i2c: I2C) -> Self {
         Self {
             i2c,
-            temp_calib: TempCalibration::default(),
-            press_calib: PressCalibration::default(),
+            calibration: Calibration::default(),
+            settings: Settings::DEFAULT,
+            ambient_celsius: 25,
         }
     }
 
     /// Check the chip identity, soft-reset the sensor and read the calibration data.
-    pub async fn init(&mut self) {
+    pub async fn init(&mut self) -> Result<(), I2C::Error> {
         info!("Read CHIP_ID");
         // To read a register, we need to do a write_read, i.e., first write
         // the address of the register we want to read and then read from the bus.
         // There is a conveniece method for this in embedded-hal
-        let chip_id = self.read_reg(regs::CHIP_ID).await.unwrap();
+        let chip_id = self.read_reg(regs::CHIP_ID).await?;
         defmt::assert_eq!(chip_id, CHIP_ID, "Chip ID should match");
 
         info!("Read VARIANT_ID");
-        let variant_id = self.read_reg(regs::VARIANT_ID).await.unwrap();
+        let variant_id = self.read_reg(regs::VARIANT_ID).await?;
         defmt::assert_eq!(variant_id, VARIANT_ID, "Variant ID should match");
 
         info!("CHIP_ID and VARIANT_ID match!");
 
         info!("Soft reset");
-        self.write_reg(regs::RESET, SOFT_RESET_CMD).await.unwrap();
+        self.write_reg(regs::RESET, SOFT_RESET_CMD).await?;
         // Start-up time (t_startup) is 2 ms, give it a bit more
         Timer::after(Duration::from_millis(5)).await;
 
-        self.temp_calib = self.read_temp_calibration().await.unwrap();
-        info!("Temperature calibration: {}", self.temp_calib);
-
-        self.press_calib = self.read_press_calibration().await.unwrap();
-        info!("Pressure calibration: {}", self.press_calib);
+        self.calibration = self.read_calibration().await?;
+        info!("Calibration: {}", self.calibration);
+        Ok(())
     }
 
-    /// Temperature calibration parameters read during [`Self::init`]
-    pub fn temp_calibration(&self) -> TempCalibration {
-        self.temp_calib
+    /// Calibration parameters read during [`Self::init`]
+    pub fn calibration(&self) -> Calibration {
+        self.calibration
     }
 
-    /// Trigger a single forced-mode measurement and return the temperature in 1/100 °C
-    /// (e.g. `2345` = 23.45 °C).
+    /// Change the oversampling used by the next measurements
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+    }
+
+    /// Trigger a single forced-mode measurement and return all compensated values.
     ///
-    /// Only temperature is measured (pressure and humidity are skipped, gas is not enabled).
-    pub async fn read_temperature(&mut self) -> Result<i32, I2C::Error> {
-        // Humidity skipped. Datasheet recommends writing ctrl_hum before ctrl_meas.
-        self.write_reg(regs::CTRL_HUM, Oversampling::Skipped as u8)
-            .await?;
-
-        // osrs_t = 2x, osrs_p = skipped, mode = forced -> starts the measurement
-        let ctrl_meas = ((Oversampling::X2 as u8) << 5)
-            | ((Oversampling::Skipped as u8) << 2)
-            | Mode::Forced as u8;
-        self.write_reg(regs::CTRL_MEAS, ctrl_meas).await?;
-
-        // Wait until the new data flag is set
-        loop {
-            Timer::after(Duration::from_millis(2)).await;
-            let status = self.read_reg(regs::MEAS_STATUS_0).await?;
-            if status & NEW_DATA != 0 {
-                break;
-            }
+    /// Temperature, pressure and humidity are always measured. With a `heater`, the hot
+    /// plate is heated as given and the gas resistance is measured too; without one,
+    /// [`Measurement::gas_resistance_ohm`] is `None`.
+    pub async fn measure(
+        &mut self,
+        heater: Option<Heater>,
+    ) -> Result<Measurement, Error<I2C::Error>> {
+        let writes =
+            self.calibration
+                .forced_mode_writes(&self.settings, heater, self.ambient_celsius);
+        for &(reg, value) in writes.as_slice() {
+            self.write_reg(reg, value).await?;
         }
 
-        let temp_adc = self.read_raw_temperature().await?;
-        Ok(self.temp_calib.compensate(temp_adc))
+        // Wait as long as the measurement takes, then poll for the result
+        let heating_ms = heater.map_or(0, |h| h.duration_ms);
+        let expected = Duration::from_micros(self.settings.measurement_duration_us().into())
+            + Duration::from_millis(heating_ms.into());
+        Timer::after(expected).await;
+
+        let raw = self.wait_for_field_0(MEASUREMENT_TIMEOUT).await?;
+        let measurement = self.calibration.compensate(&raw);
+        self.ambient_celsius = (measurement.temperature_centi_celsius / 100).clamp(-128, 127) as i8;
+        Ok(measurement)
     }
 
-    /// Trigger a single forced-mode measurement and return the pressure in Pa.
+    /// Read field 0 until it holds new data, then return it.
     ///
-    /// Pressure uses the highest oversampling (lowest noise, about 1.3 Pa RMS per the
-    /// datasheet); temperature is measured once because the pressure formula needs it.
-    /// Humidity and gas are skipped.
-    pub async fn read_pressure(&mut self) -> Result<f64, I2C::Error> {
-        self.write_reg(regs::CTRL_HUM, Oversampling::Skipped as u8)
-            .await?;
-
-        // osrs_t = 1x, osrs_p = 16x, mode = forced -> starts the measurement
-        let ctrl_meas =
-            ((Oversampling::X1 as u8) << 5) | ((Oversampling::X16 as u8) << 2) | Mode::Forced as u8;
-        self.write_reg(regs::CTRL_MEAS, ctrl_meas).await?;
-
-        // Wait until the new data flag is set
+    /// The whole field is read in one burst: the sensor shadows its data registers, so a
+    /// burst read never mixes two measurements.
+    async fn wait_for_field_0(&mut self, timeout: Duration) -> Result<RawData, Error<I2C::Error>> {
+        let deadline = Instant::now() + timeout;
         loop {
-            Timer::after(Duration::from_millis(2)).await;
-            let status = self.read_reg(regs::MEAS_STATUS_0).await?;
-            if status & NEW_DATA != 0 {
-                break;
+            let mut field = [0u8; FIELD_LEN];
+            self.i2c
+                .write_read(ADDRESS, &[regs::MEAS_STATUS_0], &mut field)
+                .await?;
+            let raw = RawData::from_field(&field);
+            if raw.new_data {
+                return Ok(raw);
             }
+            if Instant::now() > deadline {
+                return Err(Error::Timeout);
+            }
+            Timer::after(POLL_INTERVAL).await;
         }
-
-        // press_msb, press_lsb, press_xlsb, temp_msb, temp_lsb, temp_xlsb
-        let mut buf = [0u8; 6];
-        self.i2c
-            .write_read(ADDRESS, &[regs::PRESS_MSB_0], &mut buf)
-            .await?;
-        let press_adc = ((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4);
-        let temp_adc = ((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4);
-
-        let t_lin = self.temp_calib.t_lin(temp_adc);
-        Ok(self.press_calib.compensate(press_adc, t_lin))
     }
 
-    /// Read the raw 20 bit temperature ADC value of field 0
-    pub async fn read_raw_temperature(&mut self) -> Result<u32, I2C::Error> {
-        let mut buf = [0u8; 3];
+    /// Read the three calibration blocks (datasheet tables 13 to 16; block boundaries as in
+    /// Bosch's BME69x API).
+    async fn read_calibration(&mut self) -> Result<Calibration, I2C::Error> {
+        let mut c1 = [0u8; 23];
         self.i2c
-            .write_read(ADDRESS, &[regs::TEMP_MSB_0], &mut buf)
+            .write_read(ADDRESS, &[COEFF1_ADDR], &mut c1)
             .await?;
-        // msb<19:12>, lsb<11:4>, xlsb<7:4> -> <3:0>
-        Ok(((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4))
-    }
-
-    async fn read_temp_calibration(&mut self) -> Result<TempCalibration, I2C::Error> {
-        let mut t1 = [0u8; 2];
+        let mut c2 = [0u8; 14];
         self.i2c
-            .write_read(ADDRESS, &[regs::PAR_T1_LSB], &mut t1)
+            .write_read(ADDRESS, &[COEFF2_ADDR], &mut c2)
             .await?;
-
-        // par_t2 (0x8A/0x8B) and par_t3 (0x8C) are consecutive
-        let mut t2_t3 = [0u8; 3];
+        let mut c3 = [0u8; 5];
         self.i2c
-            .write_read(ADDRESS, &[regs::PAR_T2_LSB], &mut t2_t3)
+            .write_read(ADDRESS, &[COEFF3_ADDR], &mut c3)
             .await?;
-
-        Ok(TempCalibration {
-            par_t1: u16::from_le_bytes(t1),
-            par_t2: i16::from_le_bytes([t2_t3[0], t2_t3[1]]),
-            par_t3: t2_t3[2] as i8,
-        })
-    }
-
-    async fn read_press_calibration(&mut self) -> Result<PressCalibration, I2C::Error> {
-        // 0x8E..=0x9F in one read; index = register address - 0x8E
-        let mut c = [0u8; 18];
-        self.i2c
-            .write_read(ADDRESS, &[regs::PAR_P_START], &mut c)
-            .await?;
-
-        Ok(PressCalibration {
-            par_p5: i16::from_le_bytes([c[0], c[1]]),   // 0x8E/0x8F
-            par_p6: i16::from_le_bytes([c[2], c[3]]),   // 0x90/0x91
-            par_p7: c[4] as i8,                         // 0x92
-            par_p8: c[5] as i8,                         // 0x93
-            par_p1: u16::from_le_bytes([c[6], c[7]]),   // 0x94/0x95
-            par_p2: u16::from_le_bytes([c[8], c[9]]),   // 0x96/0x97
-            par_p3: c[10] as i8,                        // 0x98
-            par_p4: c[11] as i8,                        // 0x99
-            par_p9: i16::from_le_bytes([c[14], c[15]]), // 0x9C/0x9D
-            par_p10: c[16] as i8,                       // 0x9E
-            par_p11: c[17] as i8,                       // 0x9F
-        })
+        Ok(Calibration::from_registers(&c1, &c2, &c3))
     }
 
     async fn read_reg(&mut self, reg: u8) -> Result<u8, I2C::Error> {

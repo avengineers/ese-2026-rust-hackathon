@@ -45,7 +45,7 @@ pub async fn task(
     mut sensor: BME690<I2c<'static, Async>>,
     moves: Sender<'static, CriticalSectionRawMutex, Move, 4>,
 ) {
-    sensor.init().await;
+    sensor.init().await.unwrap();
     // Two ring buffers: the last raw readings for the average, and the last averages to look
     // 1 s back. `[0.0f64; N]` is `double raw[N] = {0}`. Index = readings modulo size.
     // `averages` has one extra slot so that "now" and "1 s ago" never share a slot.
@@ -62,11 +62,11 @@ pub async fn task(
         ticker.next().await;
         // read_pressure() returns Ok(value) or Err(error). `let Ok(x) = ... else` takes the
         // value, or runs the else block on an error. One bad reading is skipped, not fatal.
-        let Ok(pressure) = sensor.read_pressure().await else {
+        let Ok(measurement) = sensor.measure(None).await else {
             warn!("pressure read failed");
             continue;
         };
-        raw[readings % AVERAGE_N] = pressure;
+        raw[readings % AVERAGE_N] = measurement.pressure_pa as f64;
         readings += 1;
         // In the first 0.5 s the buffer is not full yet, so average only what is there.
         let filled = readings.min(AVERAGE_N);

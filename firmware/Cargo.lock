@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bme690-compensation"
+version = "0.1.0"
+dependencies = [
+ "defmt 1.2.0",
+]
+
+[[package]]
 name = "byte-slice-cast"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -601,21 +608,28 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 name = "ese-2026-firmware"
 version = "0.1.0"
 dependencies = [
+ "bme690-compensation",
  "cortex-m",
  "cortex-m-rt",
  "critical-section",
  "defmt 1.2.0",
  "defmt-rtt",
  "embassy-executor",
+ "embassy-futures",
  "embassy-rp",
  "embassy-sync",
  "embassy-time",
  "embedded-graphics",
  "embedded-hal-async",
+ "ese-ui",
  "heapless",
  "panic-probe",
  "ssd1306",
 ]
+
+[[package]]
+name = "ese-ui"
+version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"

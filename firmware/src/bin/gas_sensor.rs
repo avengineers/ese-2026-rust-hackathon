@@ -1,4 +1,4 @@
-//! A small example program that shows how to use the SSD1306 display
+//! Reads all values of the BME690 gas sensor once per second and logs them
 
 #![no_std]
 #![no_main]
@@ -31,11 +31,24 @@ async fn main(_spawner: Spawner) {
     let i2c = i2c::I2c::new(p.I2C0, scl, sda, Irqs, i2c::Config::default());
 
     let mut bme = bme690::BME690::new(i2c);
-    bme.init().await;
+    bme.init().await.unwrap();
 
     loop {
-        let t = bme.read_temperature().await.unwrap();
-        info!("Temperature: {}.{:02} degC", t / 100, (t % 100).abs());
+        let m = bme.measure(Some(bme690::Heater::DEFAULT)).await.unwrap();
+        let t = m.temperature_centi_celsius;
+        info!(
+            "Temperature: {}.{:02} degC, pressure: {}.{:02} hPa, humidity: {}.{:03} %",
+            t / 100,
+            (t % 100).abs(),
+            m.pressure_pa / 100,
+            m.pressure_pa % 100,
+            m.humidity_milli_percent / 1000,
+            m.humidity_milli_percent % 1000,
+        );
+        match m.gas_resistance_ohm {
+            Some(r) => info!("Gas resistance: {} Ohm", r),
+            None => warn!("No valid gas measurement (heater not stable?)"),
+        }
         Timer::after_secs(1).await;
     }
 }
