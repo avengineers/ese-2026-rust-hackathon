@@ -3,9 +3,9 @@
 #![no_std]
 #![no_main]
 
-use cortex_m::asm::wfi;
 use embassy_executor::Spawner;
 use embassy_rp::{bind_interrupts, i2c, peripherals::I2C0};
+use embassy_time::Timer;
 
 use ese_2026_firmware::bme690;
 
@@ -34,6 +34,8 @@ async fn main(_spawner: Spawner) {
     bme.init().await;
 
     loop {
-        wfi();
+        let t = bme.read_temperature().await.unwrap();
+        info!("Temperature: {}.{:02} degC", t / 100, (t % 100).abs());
+        Timer::after_secs(1).await;
     }
 }
