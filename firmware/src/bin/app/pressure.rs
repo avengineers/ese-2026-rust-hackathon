@@ -1,20 +1,30 @@
-//! Pressure signal chain: reads the BME690, averages, and reports slow up and down moves.
-//! Same method as `tools/plot_pressure.py`, see docs/app.md.
+//! Sensor task: owns the BME690. Runs the pressure signal chain (slow up and down moves) and
+//! sends a full measurement (all values, with gas) to the main logic once per second.
+//! The move detection uses the same method as `tools/plot_pressure.py`, see docs/app.md.
 //!
 //! Why pressure: air pressure drops about 12 Pa per metre of height, so lifting the board by
 //! 30 cm changes it by about 4 Pa. That is visible once the sensor noise is averaged out.
+//!
+//! Why one task for both jobs: there is one sensor on one I2C bus, so exactly one task may
+//! talk to it. In C you would also have one driver module that serves both users.
 
 use defmt::{info, warn};
 use embassy_rp::{i2c::I2c, mode::Async};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Sender};
 use embassy_time::{Duration, Ticker};
+use ese_ui::buttons::REFRESH_MS;
 
-use ese_2026_firmware::bme690::BME690;
+use ese_2026_firmware::bme690::{BME690, Heater, Measurement};
 
 // `const` is like `#define`, but with a type.
 // One reading every 50 ms = 20 readings per second. Fast enough for a hand move of about
-// one second, slow enough to keep the I2C bus mostly free.
-const PERIOD: Duration = Duration::from_millis(50);
+// one second. One reading without the gas heater takes about 45 ms, so 50 ms is close to
+// the fastest the sensor can do.
+const PERIOD_MS: u64 = 50;
+// Every 20th reading (once per second, the screen refresh time from the display UI) is a
+// full one with the gas heater on, about 150 ms. During that time the pressure chain misses
+// about 2 readings; the Ticker then catches up, and the average hides the gap.
+const ALL_VALUES_EVERY: usize = (REFRESH_MS / PERIOD_MS) as usize;
 // Moving average over 0.5 s (10 readings) to remove sensor noise, compared with the average
 // 1 s ago (20 readings back). A hand move lasts about a second, so 1 s sees most of it.
 const AVERAGE_N: usize = 10;
@@ -35,15 +45,17 @@ pub enum Move {
     Down,
 }
 
-/// Sends one `Move` when a move has ended.
+/// Sends one `Move` into the MOVES queue when a move has ended, and one measurement per
+/// second into the MEASUREMENTS queue (`None` if that measurement failed).
 // `#[embassy_executor::task]` turns this function into a task that main can start. The task
-// owns the BME690 driver (no other code can reach it) and the sending end of the queue.
+// owns the BME690 driver (no other code can reach it) and the sending ends of two queues.
 // `'static` means the value lives for the whole program, which a task needs because it
 // never ends.
 #[embassy_executor::task]
 pub async fn task(
     mut sensor: BME690<I2c<'static, Async>>,
     moves: Sender<'static, CriticalSectionRawMutex, Move, 4>,
+    measurements: Sender<'static, CriticalSectionRawMutex, Option<Measurement>, 4>,
 ) {
     sensor.init().await.unwrap();
     // Two ring buffers: the last raw readings for the average, and the last averages to look
@@ -57,23 +69,42 @@ pub async fn task(
     let mut moving: Option<Move> = None;
     // A Ticker wakes up at fixed times, so the period does not drift by the time the code
     // takes (unlike a delay at the end of the loop).
-    let mut ticker = Ticker::every(PERIOD);
+    let mut ticker = Ticker::every(Duration::from_millis(PERIOD_MS));
     loop {
         ticker.next().await;
-        // read_pressure() returns Ok(value) or Err(error). `let Ok(x) = ... else` takes the
-        // value, or runs the else block on an error. One bad reading is skipped, not fatal.
-        let Ok(measurement) = sensor.measure(None).await else {
-            warn!("pressure read failed");
+        // The first reading (readings = 0) is a full one, so the screen has values at once.
+        let all_values = readings % ALL_VALUES_EVERY == 0;
+        // `if` is an expression in Rust: it gives a value, like `a ? b : c` in C.
+        let heater = if all_values {
+            Some(Heater::DEFAULT)
+        } else {
+            None
+        };
+        // measure() returns Ok(measurement) or Err(error), like a C function that returns a
+        // status code plus an output parameter. `.ok()` turns that into Some / None.
+        let measurement = sensor.measure(heater).await.ok();
+        if all_values {
+            // Waits only if the MEASUREMENTS queue is full (main logic is behind).
+            measurements.send(measurement).await;
+        }
+        // `let Some(x) = ... else` takes the value, or runs the else block when it is None.
+        // One failed reading is skipped, not fatal.
+        let Some(measurement) = measurement else {
+            warn!("measurement failed");
             continue;
         };
+        // `as f64` is a type cast, like `(double)x` in C. The sensor gives whole pascals;
+        // the average gives the fractions back.
         raw[readings % AVERAGE_N] = measurement.pressure_pa as f64;
         readings += 1;
         // In the first 0.5 s the buffer is not full yet, so average only what is there.
         let filled = readings.min(AVERAGE_N);
         let average = raw[..filled].iter().sum::<f64>() / filled as f64;
         averages[readings % (LAG_N + 1)] = average;
-        if readings <= LAG_N {
-            continue; // less than 1 s of history, nothing to compare with yet
+        if readings <= LAG_N + AVERAGE_N {
+            // The average from 1 s ago must be a full one (10 readings), else the first
+            // averages, built from only a few readings, look like a move.
+            continue;
         }
         // Change over the last second. Comparing two averages, not two raw readings, removes
         // the noise; comparing over 1 s ignores the slow drift of the weather.
