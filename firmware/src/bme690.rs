@@ -49,6 +49,14 @@ pub mod regs {
 
     /// Calibration parameter `par_t3` (0x8C), datasheet Table 13
     pub const PAR_T3: u8 = 0x8C;
+
+    /// `press_msb [0]`, followed by `press_lsb [0]` (0x20), `press_xlsb [0]` (0x21) and then
+    /// the temperature registers from 0x22, so one 6-byte read gets both (datasheet 5.3.5.1)
+    pub const PRESS_MSB_0: u8 = 0x1F;
+
+    /// First pressure calibration register: `par_p5` LSB. All of `par_p1`..`par_p11` sit in
+    /// 0x8E..=0x9F (18 bytes), datasheet Table 14
+    pub const PAR_P_START: u8 = 0x8E;
 }
 
 /// Value to write to [`regs::RESET`] to trigger a soft reset
@@ -101,12 +109,74 @@ impl TempCalibration {
         let partial_data6 = partial_data5 / 4_294_967_296;
         ((partial_data6 * 25) / 16_384) as i32
     }
+
+    /// Floating point formula from the datasheet, section "Temperature measurement".
+    ///
+    /// Returns the temperature in °C. The pressure formula needs it as `t_lin`.
+    pub fn t_lin(&self, temp_adc: u32) -> f64 {
+        let temp_adc = temp_adc as f64 * 16.0;
+        let partial_data1 = temp_adc - self.par_t1 as f64 * 256.0;
+        let partial_data2 = partial_data1 * self.par_t2 as f64 / 1_073_741_824.0; // 2^30
+        partial_data2 + partial_data1 * partial_data1 * (self.par_t3 as f64 / 281_474_976_710_656.0) // 2^48
+    }
+}
+
+/// Pressure calibration parameters read from the sensor's NVM.
+///
+/// Types as in Bosch's BME690 sensor API (`struct bme69x_calib_data`); the datasheet does not
+/// say which ones are signed.
+#[derive(Clone, Copy, Debug, Default, defmt::Format)]
+pub struct PressCalibration {
+    pub par_p1: u16,
+    pub par_p2: u16,
+    pub par_p3: i8,
+    pub par_p4: i8,
+    pub par_p5: i16,
+    pub par_p6: i16,
+    pub par_p7: i8,
+    pub par_p8: i8,
+    pub par_p9: i16,
+    pub par_p10: i8,
+    pub par_p11: i8,
+}
+
+impl PressCalibration {
+    /// Compensate a raw 20 bit pressure ADC value, using the temperature `t_lin` in °C.
+    ///
+    /// Returns the pressure in Pa. Floating point formula from the datasheet, section
+    /// "Pressure measurement". The datasheet's integer version has unclear operator
+    /// precedence in two lines, so this one uses `f64`.
+    pub fn compensate(&self, press_adc: u32, t_lin: f64) -> f64 {
+        let press_adc = press_adc as f64 * 16.0;
+        let t2 = t_lin * t_lin;
+        let t3 = t2 * t_lin;
+
+        let partial_out1 = self.par_p1 as f64 * 8.0
+            + self.par_p2 as f64 / 64.0 * t_lin
+            + self.par_p3 as f64 / 256.0 * t2
+            + self.par_p4 as f64 / 32_768.0 * t3;
+
+        let partial_out2 = press_adc
+            * ((self.par_p5 as f64 - 16_384.0) / 1_048_576.0 // 2^14, 2^20
+                + (self.par_p6 as f64 - 16_384.0) / 536_870_912.0 * t_lin // 2^29
+                + self.par_p7 as f64 / 4_294_967_296.0 * t2 // 2^32
+                + self.par_p8 as f64 / 137_438_953_472.0 * t3); // 2^37
+
+        let press_adc2 = press_adc * press_adc;
+        let partial_data2 = self.par_p9 as f64 / 281_474_976_710_656.0 // 2^48
+            + self.par_p10 as f64 / 281_474_976_710_656.0 * t_lin;
+        let partial_data4 = press_adc2 * partial_data2
+            + press_adc2 * press_adc * self.par_p11 as f64 / 36_893_488_147_419_103_232.0; // 2^65
+
+        partial_out1 + partial_out2 + partial_data4
+    }
 }
 
 /// BME690 driver
 pub struct BME690<I2C: embedded_hal_async::i2c::I2c> {
     i2c: I2C,
     temp_calib: TempCalibration,
+    press_calib: PressCalibration,
 }
 
 impl<I2C: embedded_hal_async::i2c::I2c> BME690<I2C> {
@@ -117,6 +187,7 @@ impl<I2C: embedded_hal_async::i2c::I2c> BME690<I2C> {
         Self {
             i2c,
             temp_calib: TempCalibration::default(),
+            press_calib: PressCalibration::default(),
         }
     }
 
@@ -142,6 +213,9 @@ impl<I2C: embedded_hal_async::i2c::I2c> BME690<I2C> {
 
         self.temp_calib = self.read_temp_calibration().await.unwrap();
         info!("Temperature calibration: {}", self.temp_calib);
+
+        self.press_calib = self.read_press_calibration().await.unwrap();
+        info!("Pressure calibration: {}", self.press_calib);
     }
 
     /// Temperature calibration parameters read during [`Self::init`]
@@ -177,6 +251,41 @@ impl<I2C: embedded_hal_async::i2c::I2c> BME690<I2C> {
         Ok(self.temp_calib.compensate(temp_adc))
     }
 
+    /// Trigger a single forced-mode measurement and return the pressure in Pa.
+    ///
+    /// Pressure uses the highest oversampling (lowest noise, about 1.3 Pa RMS per the
+    /// datasheet); temperature is measured once because the pressure formula needs it.
+    /// Humidity and gas are skipped.
+    pub async fn read_pressure(&mut self) -> Result<f64, I2C::Error> {
+        self.write_reg(regs::CTRL_HUM, Oversampling::Skipped as u8)
+            .await?;
+
+        // osrs_t = 1x, osrs_p = 16x, mode = forced -> starts the measurement
+        let ctrl_meas =
+            ((Oversampling::X1 as u8) << 5) | ((Oversampling::X16 as u8) << 2) | Mode::Forced as u8;
+        self.write_reg(regs::CTRL_MEAS, ctrl_meas).await?;
+
+        // Wait until the new data flag is set
+        loop {
+            Timer::after(Duration::from_millis(2)).await;
+            let status = self.read_reg(regs::MEAS_STATUS_0).await?;
+            if status & NEW_DATA != 0 {
+                break;
+            }
+        }
+
+        // press_msb, press_lsb, press_xlsb, temp_msb, temp_lsb, temp_xlsb
+        let mut buf = [0u8; 6];
+        self.i2c
+            .write_read(ADDRESS, &[regs::PRESS_MSB_0], &mut buf)
+            .await?;
+        let press_adc = ((buf[0] as u32) << 12) | ((buf[1] as u32) << 4) | ((buf[2] as u32) >> 4);
+        let temp_adc = ((buf[3] as u32) << 12) | ((buf[4] as u32) << 4) | ((buf[5] as u32) >> 4);
+
+        let t_lin = self.temp_calib.t_lin(temp_adc);
+        Ok(self.press_calib.compensate(press_adc, t_lin))
+    }
+
     /// Read the raw 20 bit temperature ADC value of field 0
     pub async fn read_raw_temperature(&mut self) -> Result<u32, I2C::Error> {
         let mut buf = [0u8; 3];
@@ -203,6 +312,28 @@ impl<I2C: embedded_hal_async::i2c::I2c> BME690<I2C> {
             par_t1: u16::from_le_bytes(t1),
             par_t2: i16::from_le_bytes([t2_t3[0], t2_t3[1]]),
             par_t3: t2_t3[2] as i8,
+        })
+    }
+
+    async fn read_press_calibration(&mut self) -> Result<PressCalibration, I2C::Error> {
+        // 0x8E..=0x9F in one read; index = register address - 0x8E
+        let mut c = [0u8; 18];
+        self.i2c
+            .write_read(ADDRESS, &[regs::PAR_P_START], &mut c)
+            .await?;
+
+        Ok(PressCalibration {
+            par_p5: i16::from_le_bytes([c[0], c[1]]),   // 0x8E/0x8F
+            par_p6: i16::from_le_bytes([c[2], c[3]]),   // 0x90/0x91
+            par_p7: c[4] as i8,                         // 0x92
+            par_p8: c[5] as i8,                         // 0x93
+            par_p1: u16::from_le_bytes([c[6], c[7]]),   // 0x94/0x95
+            par_p2: u16::from_le_bytes([c[8], c[9]]),   // 0x96/0x97
+            par_p3: c[10] as i8,                        // 0x98
+            par_p4: c[11] as i8,                        // 0x99
+            par_p9: i16::from_le_bytes([c[14], c[15]]), // 0x9C/0x9D
+            par_p10: c[16] as i8,                       // 0x9E
+            par_p11: c[17] as i8,                       // 0x9F
         })
     }
 
