@@ -5,6 +5,7 @@
 
 use core::fmt::Write as _;
 
+use defmt::{Debug2Format, warn};
 use embassy_rp::{i2c::I2c, mode::Async};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Receiver};
 // `as _` imports a trait (a set of functions a type provides, like a table of function
@@ -55,7 +56,6 @@ pub async fn task(
         DisplayRotation::Rotate0,
     )
     .into_buffered_graphics_mode();
-    display.init().await.unwrap();
     // Small font for title, unit and page number, big bold font for the value.
     let small = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
     let big = MonoTextStyle::new(&FONT_9X18_BOLD, BinaryColor::On);
@@ -64,16 +64,30 @@ pub async fn task(
         .stroke_width(3)
         .stroke_alignment(StrokeAlignment::Inside)
         .build();
+    // true = the display must be set up (init) before the next picture.
+    let mut needs_init = true;
     loop {
         // Sleeps until the main logic sends something to show.
         let view = views.receive().await;
 
-        // The display controller turns the picture itself. It also swaps width and height
-        // for 90 and 270 degrees, so the layout below reads the size from the display.
-        display
-            .set_rotation(rotation(view.orientation))
-            .await
-            .unwrap();
+        // Set the display up at the start, and again after an I2C error. Why: a display that
+        // was unplugged and plugged in again has lost its settings (it is off). Doing it for
+        // every picture would also work, but init() switches the display off for a moment,
+        // and that is a visible blink.
+        // set_rotation() first, because init() sends the stored rotation. The display
+        // controller turns the picture itself; for 90 and 270 degrees it also swaps width and
+        // height, so the layout below reads the size from the display.
+        let mut setup = display.set_rotation(rotation(view.orientation)).await;
+        if setup.is_ok() && needs_init {
+            setup = display.init().await;
+        }
+        // A missing display must not stop the app: log it and try again with the next picture.
+        if let Err(error) = setup {
+            warn!("display not reachable: {}", Debug2Format(&error));
+            needs_init = true;
+            continue;
+        }
+        needs_init = false;
 
         // The value as text. `heapless::String<16>` is a fixed-size string on the stack,
         // no heap (C: char number[16]).
@@ -139,7 +153,10 @@ pub async fn task(
             draw_text(&page, 57, small);
         }
         // Send the frame buffer to the display over I2C.
-        display.flush().await.unwrap();
+        if let Err(error) = display.flush().await {
+            warn!("display not reachable: {}", Debug2Format(&error));
+            needs_init = true;
+        }
     }
 }
 
